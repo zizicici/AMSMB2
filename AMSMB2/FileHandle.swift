@@ -365,41 +365,30 @@ final class SMB2FileHandle: @unchecked Sendable {
     }
 
     func read(length: Int = 0) throws -> Data {
-        precondition(
-            length <= UInt32.max, "Length bigger than UInt32.max can't be handled by libsmb2."
-        )
-
-        let count = length > 0 ? length : optimizedReadSize
-        var buffer = Data(repeating: 0, count: count)
-        let result = try buffer.withUnsafeMutableBytes { buffer in
-            try client.async_await { context, cbPtr -> Int32 in
-                smb2_read_async(
-                    context, try self.handle.unwrap(), buffer.baseAddress, .init(buffer.count),
-                    SMB2Client.generic_handler, cbPtr
-                )
-            }
-        }
-        return Data(buffer.prefix(Int(result)))
+        try read(toAbsoluteOffset: nil, length: length)
     }
 
-    func read(toAbsoluteOffset offset: UInt64, length: Int = 0) throws -> Data {
-        precondition(
-            length <= UInt32.max, "Length bigger than UInt32.max can't be handled by libsmb2."
-        )
-
+    func read(toAbsoluteOffset offset: UInt64?, length: Int = 0) throws -> Data {
         let count = length > 0 ? length : optimizedReadSize
-        var buffer = Data(repeating: 0, count: count)
-        let result = try buffer.withUnsafeMutableBytes { buffer in
-            try client.async_await { context, cbPtr -> Int32 in
-                smb2_pread_async(
-                    context, try self.handle.unwrap(), buffer.baseAddress, .init(buffer.count),
-                    offset, SMB2Client.generic_handler, cbPtr
-                )
+        guard let requested = UInt32(exactly: count) else { throw POSIXError(.EINVAL) }
+        var buffer = Data(count: count)
+        let result = try buffer.withUnsafeMutableBytes { bytes in
+            try client.async_await { context, callback -> Int32 in
+                let handle = try self.handle.unwrap()
+                if let offset {
+                    return smb2_pread_async(context, handle, bytes.baseAddress, requested, offset,
+                                            SMB2Client.generic_handler, callback)
+                }
+                return smb2_read_async(context, handle, bytes.baseAddress, requested,
+                                       SMB2Client.generic_handler, callback)
             }
         }
-        // Copy like read(length:) does: a bare slice pins the whole chunk
-        // buffer for as long as the caller holds the result.
-        return Data(buffer.prefix(Int(result)))
+        let received = Int(result)
+        guard received > 0 else { return Data() }
+        if received == count { return buffer }
+        guard received < count else { throw POSIXError(.EIO) }
+        // A Foundation Data slice can keep the full negotiated buffer alive.
+        return buffer.withUnsafeBytes { Data(bytes: $0.baseAddress!, count: received) }
     }
 
     static func optimizedWriteSize(on client: SMB2Client) -> Int {
