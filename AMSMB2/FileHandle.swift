@@ -383,7 +383,7 @@ final class SMB2FileHandle: @unchecked Sendable {
         return Data(buffer.prefix(Int(result)))
     }
 
-    var optimizedWriteSize: Int {
+    static func optimizedWriteSize(on client: SMB2Client) -> Int {
         let size = (try? client.withThreadSafeContext(smb2_get_max_write_size)) ?? 0
         return size > 0 ? Int(clamping: size) : Self.unnegotiatedChunkSize
     }

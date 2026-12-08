@@ -1841,7 +1841,7 @@ extension SMB2Manager {
         let sourceKey = try fileSource.requestResumeKey()
         // MS-SMB2 caps a single SRV_COPYCHUNK at 1 MiB regardless of the
         // negotiated write size.
-        let chunkSize = min(fileSource.optimizedWriteSize, 1_048_576)
+        let chunkSize = min(SMB2FileHandle.optimizedWriteSize(on: client), 1_048_576)
         let fileDest = try SMB2FileHandle(forCreatingIfNotExistsAtPath: toPath, on: client)
         defer { try? fileDest.close() }
         var shouldContinue = true
@@ -1941,42 +1941,33 @@ extension SMB2Manager {
         client: SMB2Client, from stream: InputStream, toPath: String,
         offset: Int64? = nil, overwrite: Bool = false, chunkSize: Int = 0, progress: WriteProgressHandler
     ) throws {
-        let file: SMB2FileHandle
-        if offset != nil {
-            file = try SMB2FileHandle(forWritingAtPath: toPath, on: client)
-        } else if overwrite {
-            file = try SMB2FileHandle(forOverwritingOrCreatingAtPath: toPath, on: client)
-        } else {
-            file = try SMB2FileHandle(forCreatingIfNotExistsAtPath: toPath, on: client)
-        }
-        defer { try? file.close() }
-        if let offset {
-            try file.resize(to: UInt64(offset))
-        }
-
-        // Cap the segment buffer: a chunk larger than the negotiated write
-        // size would be allocated in full per segment while the server only
-        // accepts negotiated-size writes anyway.
-        let chunkSize = min(chunkSize > 0 ? chunkSize : file.optimizedWriteSize, 16 << 20)
-        var totalWritten: UInt64 = 0
-
+        let chunkSize = min(chunkSize > 0 ? chunkSize : SMB2FileHandle.optimizedWriteSize(on: client), 16 << 20)
         try stream.withOpenStream {
-            while true {
-                let segment = try stream.readData(maxLength: chunkSize)
-                if segment.isEmpty {
-                    break
-                }
+            // File streams can open successfully and only report a source error on their first read.
+            var segment = try stream.readData(maxLength: chunkSize)
+            let file: SMB2FileHandle
+            if offset != nil {
+                file = try SMB2FileHandle(forWritingAtPath: toPath, on: client)
+            } else if overwrite {
+                file = try SMB2FileHandle(forOverwritingOrCreatingAtPath: toPath, on: client)
+            } else {
+                file = try SMB2FileHandle(forCreatingIfNotExistsAtPath: toPath, on: client)
+            }
+            defer { try? file.close() }
+            if let offset { try file.resize(to: UInt64(offset)) }
+
+            var totalWritten: UInt64 = 0
+            while !segment.isEmpty {
                 let written = try file.write(toAbsoluteOffset: UInt64(offset ?? 0) + totalWritten, data: segment)
                 totalWritten += UInt64(written)
-
                 if let shouldContinue = progress?(Int64(totalWritten)), !shouldContinue {
                     break
                 }
+                segment = try stream.readData(maxLength: chunkSize)
             }
+            try file.fsync()
+            try file.close(requireAcknowledgement: true)
         }
-
-        try file.fsync()
-        try file.close(requireAcknowledgement: true)
     }
 }
 

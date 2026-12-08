@@ -723,6 +723,30 @@ class SMB2ManagerTests: XCTestCase, @unchecked Sendable {
         try await smb.echo()
     }
 
+    func testUnreadableSourcePreservesUploadDestination() async throws {
+        let smb = SMB2Manager(url: server, credential: credential)!
+        try await smb.connectShare(name: share, encrypted: encrypted)
+        let path = fileName(postfix: UUID().uuidString)
+        let payload = Data([0x61, 0x62])
+        try await smb.write(data: payload, toPath: path, progress: nil)
+        addTeardownBlock { try? await smb.removeFile(atPath: path) }
+
+        let directory = FileManager.default.temporaryDirectory
+        do {
+            try await smb.uploadItem(at: directory, toPath: path, overwrite: true, progress: nil)
+            XCTFail("Expected the directory input stream to fail")
+        } catch {
+            let preserved = try await smb.contents(atPath: path, progress: nil)
+            XCTAssertEqual(preserved, payload)
+        }
+        let empty = directory.appendingPathComponent(UUID().uuidString)
+        try Data().write(to: empty)
+        defer { try? FileManager.default.removeItem(at: empty) }
+        try await smb.uploadItem(at: empty, toPath: path, overwrite: true, progress: nil)
+        let replaced = try await smb.contents(atPath: path, progress: nil)
+        XCTAssertTrue(replaced.isEmpty)
+    }
+
     func testStreamUploadDownload() async throws {
         let file = fileName()
         let smb = SMB2Manager(url: server, credential: credential)!
