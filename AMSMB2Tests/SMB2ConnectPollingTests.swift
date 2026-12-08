@@ -70,6 +70,48 @@ final class SMB2ConnectPollingTests: XCTestCase {
         XCTAssertEqual(client.fileDescriptor.rawValue, ready[0])
     }
 
+    func testImmediateFailureOfRemainingAddressesPreservesPendingConnection() throws {
+        let client = try SMB2Client()
+        client.timeout = 1
+        var pair: [Int32] = [-1, -1]
+        guard socketpair(AF_UNIX, streamSocket, 0, &pair) == 0 else { throw POSIXError(.EIO) }
+        let candidate = pair[0], peer = pair[1]
+        defer { _ = close(peer); client.destroyContext() }
+        guard fcntl(candidate, F_SETFL, O_NONBLOCK) == 0, fcntl(peer, F_SETFL, O_NONBLOCK) == 0 else {
+            _ = close(candidate)
+            throw POSIXError(.EIO)
+        }
+        // Hold the first socket below its writable threshold while the address timer runs.
+        let data = [UInt8](repeating: 0, count: 16_384)
+        var queued = 0
+        while true {
+            let n = data.withUnsafeBytes { write(candidate, $0.baseAddress, $0.count) }
+            if n <= 0 { break }
+            queued += n
+        }
+        XCTAssertGreaterThan(queued, 0)
+        var hints = addrinfo()
+        hints.ai_family = AF_INET
+        hints.ai_socktype = streamSocket
+        var next: UnsafeMutablePointer<addrinfo>?
+        guard getaddrinfo("127.0.0.1", "445", &hints, &next) == 0, let next else {
+            _ = close(candidate)
+            throw POSIXError(.EIO)
+        }
+        // Like an unreachable address family, an unsupported family fails synchronously.
+        next.pointee.ai_family = AF_UNSPEC
+        let drain = DispatchWorkItem {
+            var buffer = [UInt8](repeating: 0, count: 16_384)
+            while buffer.withUnsafeMutableBytes({
+                read(peer, $0.baseAddress, $0.count)
+            }) > 0 {}
+        }
+        DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(350), execute: drain)
+        defer { drain.wait() }
+        try waitForConnect(client, candidates: [candidate], nextAddress: next)
+        XCTAssertEqual(client.fileDescriptor.rawValue, candidate)
+    }
+
     // Transfer the same ownership of the socket array and address list as the native resolver.
     private func waitForConnect(_ client: SMB2Client, candidates: [Int32],
                                 nextAddress: UnsafeMutablePointer<addrinfo>? = nil) throws {

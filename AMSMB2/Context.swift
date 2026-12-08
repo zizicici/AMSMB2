@@ -277,6 +277,14 @@ extension SMB2Client {
             let result = smb2_service_fd(context, event.fd, Int32(event.revents))
             isServicing = false
             if result < 0 {
+                if event.fd == -1, context.pointee.fd < 0, context.pointee.connect_cb != nil,
+                   context.pointee.connecting_fds_count > 0 {
+                    // The address timer exhausted the remaining resolver entries
+                    // synchronously. Already-started sockets can still complete.
+                    // Clear only the retry cursor; C retains and frees addrinfos.
+                    context.pointee.next_addrinfo = nil
+                    return
+                }
                 let description = errorString
                 destroyContext()
                 if result == -1 {
