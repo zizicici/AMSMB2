@@ -876,52 +876,6 @@ extension RawRepresentable where RawValue: BinaryInteger {
 }
 
 extension smb2_stat_64 {
-    init(fileInfo info: smb2_file_all_info) {
-        self.init()
-        smb2_attributes = info.basic.file_attributes
-        smb2_nlink = info.standard.number_of_links
-        smb2_ino = info.index_number
-        smb2_size = info.standard.end_of_file
-        // time_t is signed while smb2_stat_64 stores seconds in uint64 fields.
-        smb2_atime = UInt64(truncatingIfNeeded: info.basic.last_access_time.tv_sec)
-        smb2_atime_nsec = UInt64(info.basic.last_access_time.tv_usec) * 1000
-        smb2_mtime = UInt64(truncatingIfNeeded: info.basic.last_write_time.tv_sec)
-        smb2_mtime_nsec = UInt64(info.basic.last_write_time.tv_usec) * 1000
-        smb2_ctime = UInt64(truncatingIfNeeded: info.basic.change_time.tv_sec)
-        smb2_ctime_nsec = UInt64(info.basic.change_time.tv_usec) * 1000
-        smb2_btime = UInt64(truncatingIfNeeded: info.basic.creation_time.tv_sec)
-        smb2_btime_nsec = UInt64(info.basic.creation_time.tv_usec) * 1000
-        setResourceType(reparseTag: 0)
-    }
-
-    mutating func setResourceType(reparseTag: UInt32) {
-        smb2_type = smb2_attributes & UInt32(SMB2_FILE_ATTRIBUTE_DIRECTORY) != 0
-            ? UInt32(SMB2_TYPE_DIRECTORY) : UInt32(SMB2_TYPE_FILE)
-        smb2_reparse_tag = 0
-        guard smb2_attributes & UInt32(SMB2_FILE_ATTRIBUTE_REPARSE_POINT) != 0 else { return }
-        smb2_reparse_tag = reparseTag
-
-        // Match libsmb2's classification, including WSL special files and the
-        // name-surrogate bit for tags that are not explicitly known.
-        switch reparseTag {
-        case 0, UInt32(SMB2_REPARSE_TAG_SYMLINK), UInt32(SMB2_REPARSE_TAG_MOUNT_POINT),
-             UInt32(SMB2_REPARSE_TAG_LX_SYMLINK):
-            smb2_type = UInt32(SMB2_TYPE_LINK)
-        case UInt32(SMB2_REPARSE_TAG_LX_FIFO):
-            smb2_type = UInt32(SMB2_TYPE_FIFO)
-        case UInt32(SMB2_REPARSE_TAG_LX_CHR):
-            smb2_type = UInt32(SMB2_TYPE_CHARDEV)
-        case UInt32(SMB2_REPARSE_TAG_LX_BLK):
-            smb2_type = UInt32(SMB2_TYPE_BLOCKDEV)
-        case UInt32(SMB2_REPARSE_TAG_AF_UNIX):
-            smb2_type = UInt32(SMB2_TYPE_SOCKET)
-        default:
-            if reparseTag & UInt32(SMB2_REPARSE_TAG_NAME_SURROGATE_BIT) != 0 {
-                smb2_type = UInt32(SMB2_TYPE_LINK)
-            }
-        }
-    }
-
     struct ResourceType: RawRepresentable, Hashable, Sendable {
         var rawValue: UInt32
         

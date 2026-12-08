@@ -335,6 +335,16 @@ extension SMB2Client {
         return st
     }
 
+    func statWithLinkFallback(_ path: String) throws -> smb2_stat_64 {
+        do {
+            return try stat(path)
+        } catch POSIXError.ENOLINK {
+            let file = try SMB2FileHandle(path: path, .readOnly, options: .symlink, on: self)
+            defer { try? file.close() }
+            return try file.fstat()
+        }
+    }
+
     func statvfs(_ path: String) throws -> smb2_statvfs {
         var st = smb2_statvfs()
         _ = try withUnsafeMutablePointer(to: &st) { output in

@@ -15,53 +15,40 @@ import Glibc
 @testable import AMSMB2
 
 final class SMB2FileStatTests: XCTestCase {
-    func testFileInfoPreservesMetadataAndPre1970Timestamps() {
-        var info = smb2_file_all_info()
-        info.basic.file_attributes = UInt32(SMB2_FILE_ATTRIBUTE_ARCHIVE)
-        info.standard.end_of_file = 5_000_000_000
-        info.standard.number_of_links = 3
-        info.index_number = 42
-        info.basic.last_access_time = smb2_timeval(tv_sec: -1, tv_usec: 125_000)
-        info.basic.last_write_time = smb2_timeval(tv_sec: -315_619_200, tv_usec: 250_000)
-        info.basic.change_time = smb2_timeval(tv_sec: 12, tv_usec: 500_000)
-        info.basic.creation_time = smb2_timeval(tv_sec: -1_420_156_800, tv_usec: 750_000)
+    func testFileInfoPreservesMetadataAndPre1970Timestamps() throws {
+        let attributes = UInt32(SMB2_FILE_ATTRIBUTE_ARCHIVE)
+        try withStatPeer(replies: [tagReply(), .all(attributes: attributes)]) { file in
+            let stat = try file.fstat()
+            XCTAssertEqual(stat.resourceType, .file)
+            XCTAssertEqual(stat.smb2_attributes, attributes)
+            XCTAssertEqual(stat.smb2_size, 5_000_000_000)
+            XCTAssertEqual(stat.smb2_nlink, 3)
+            XCTAssertEqual(stat.smb2_ino, 42)
 
-        let stat = smb2_stat_64(fileInfo: info)
-        XCTAssertEqual(stat.resourceType, .file)
-        XCTAssertEqual(stat.smb2_attributes, info.basic.file_attributes)
-        XCTAssertEqual(stat.smb2_size, 5_000_000_000)
-        XCTAssertEqual(stat.smb2_nlink, 3)
-        XCTAssertEqual(stat.smb2_ino, 42)
-
-        var values: [URLResourceKey: any Sendable] = [:]
-        stat.populateResourceValue(&values)
-        let expected: [(URLResourceKey, TimeInterval)] = [
-            (.contentAccessDateKey, -0.875),
-            (.contentModificationDateKey, -315_619_199.75),
-            (.attributeModificationDateKey, 12.5),
-            (.creationDateKey, -1_420_156_799.25),
-        ]
-        for (key, seconds) in expected {
-            XCTAssertEqual((values[key] as? Date)?.timeIntervalSince1970 ?? .nan, seconds, accuracy: 0.000_001)
+            var values: [URLResourceKey: any Sendable] = [:]
+            stat.populateResourceValue(&values)
+            let expected: [(URLResourceKey, TimeInterval)] = [
+                (.contentAccessDateKey, -0.875),
+                (.contentModificationDateKey, -315_619_199.75),
+                (.attributeModificationDateKey, 12.5),
+                (.creationDateKey, -1_420_156_799.25),
+            ]
+            for (key, seconds) in expected {
+                XCTAssertEqual((values[key] as? Date)?.timeIntervalSince1970 ?? .nan, seconds, accuracy: 0.000_001)
+            }
         }
     }
 
-    func testNonReparseFilesIgnoreTagsAndKeepDirectoryType() {
-        var info = smb2_file_all_info()
-        info.basic.file_attributes = UInt32(SMB2_FILE_ATTRIBUTE_DIRECTORY)
-        var stat = smb2_stat_64(fileInfo: info)
-        stat.setResourceType(reparseTag: UInt32(SMB2_REPARSE_TAG_SYMLINK))
-        XCTAssertEqual(stat.resourceType, .directory)
-        XCTAssertEqual(stat.smb2_reparse_tag, 0)
+    func testNonReparseFilesIgnoreTagsAndKeepDirectoryType() throws {
+        try withStatPeer(replies: [tagReply(), .all(attributes: UInt32(SMB2_FILE_ATTRIBUTE_DIRECTORY))]) { file in
+            let stat = try file.fstat()
+            XCTAssertEqual(stat.resourceType, .directory)
+            XCTAssertEqual(stat.smb2_reparse_tag, 0)
+        }
     }
 
-    func testReparsePointsPreserveLinkAndSpecialFileTypes() {
-        var info = smb2_file_all_info()
-        info.basic.file_attributes = UInt32(SMB2_FILE_ATTRIBUTE_REPARSE_POINT)
-        var stat = smb2_stat_64(fileInfo: info)
-        // No tag (including a server that rejects the query) keeps the legacy link fallback.
-        XCTAssertEqual(stat.resourceType, .link)
-
+    func testReparsePointsPreserveLinkAndSpecialFileTypes() throws {
+        let attributes = UInt32(SMB2_FILE_ATTRIBUTE_REPARSE_POINT)
         let cases: [(UInt32, UInt32)] = [
             (UInt32(SMB2_REPARSE_TAG_SYMLINK), UInt32(SMB2_TYPE_LINK)),
             (UInt32(SMB2_REPARSE_TAG_MOUNT_POINT), UInt32(SMB2_TYPE_LINK)),
@@ -74,13 +61,16 @@ final class SMB2FileStatTests: XCTestCase {
             (0x8000_FFFE, UInt32(SMB2_TYPE_FILE)), // Unknown ordinary reparse tag.
         ]
         for (tag, type) in cases {
-            stat.setResourceType(reparseTag: tag)
-            XCTAssertEqual(stat.smb2_type, type, "Reparse tag: \(String(tag, radix: 16))")
-            XCTAssertEqual(stat.smb2_reparse_tag, tag)
+            try withStatPeer(replies: [tagReply(tag), .all(attributes: attributes)]) { file in
+                let stat = try file.fstat()
+                XCTAssertEqual(stat.smb2_type, type, "Reparse tag: \(String(tag, radix: 16))")
+                XCTAssertEqual(stat.smb2_reparse_tag, tag)
+            }
         }
-        stat.smb2_attributes |= UInt32(SMB2_FILE_ATTRIBUTE_DIRECTORY)
-        stat.setResourceType(reparseTag: 0x8000_FFFE)
-        XCTAssertEqual(stat.resourceType, .directory)
+        let directory = attributes | UInt32(SMB2_FILE_ATTRIBUTE_DIRECTORY)
+        try withStatPeer(replies: [tagReply(0x8000_FFFE), .all(attributes: directory)]) { file in
+            XCTAssertEqual(try file.fstat().resourceType, .directory)
+        }
     }
 
     func testFstatCompoundClassifiesInOrder() throws {
@@ -156,10 +146,10 @@ final class SMB2FileStatTests: XCTestCase {
         }
     }
 
-    private func tagReply() -> StatReply {
+    private func tagReply(_ reparseTag: UInt32 = UInt32(SMB2_REPARSE_TAG_SYMLINK)) -> StatReply {
         var tag = Data(repeating: 0, count: 8)
         tag.put(UInt32(SMB2_FILE_ATTRIBUTE_REPARSE_POINT), at: 0)
-        tag.put(UInt32(SMB2_REPARSE_TAG_SYMLINK), at: 4)
+        tag.put(reparseTag, at: 4)
         return StatReply(infoClass: UInt8(SMB2_FILE_ATTRIBUTE_TAG_INFORMATION), output: tag)
     }
 
@@ -260,8 +250,14 @@ private struct StatReply: Sendable {
 
     static func all(attributes: UInt32) -> Self {
         var output = Data(repeating: 0, count: 100)
-        for offset in stride(from: 0, to: 32, by: 8) {
-            output.put(UInt64(116_444_736_000_000_000), at: offset)
+        let times = [
+            smb2_timeval(tv_sec: -1_420_156_800, tv_usec: 750_000), // creation
+            smb2_timeval(tv_sec: -1, tv_usec: 125_000),             // access
+            smb2_timeval(tv_sec: -315_619_200, tv_usec: 250_000),   // write
+            smb2_timeval(tv_sec: 12, tv_usec: 500_000),             // change
+        ]
+        for (index, var time) in times.enumerated() {
+            output.put(smb2_timeval_to_win(&time), at: index * 8)
         }
         output.put(attributes, at: 32)
         output.put(UInt64(5_000_000_000), at: 48)

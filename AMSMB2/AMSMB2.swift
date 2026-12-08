@@ -555,16 +555,7 @@ public class SMB2Manager: NSObject, NSSecureCoding, Codable, NSCopying, CustomRe
         completionHandler: @Sendable @escaping (_ result: Result<[URLResourceKey: any Sendable], any Error>) -> Void
     ) {
         with(completionHandler: completionHandler) { client in
-            let stat: smb2_stat_64
-            do {
-                stat = try client.stat(path)
-            } catch POSIXError.ENOLINK {
-                // `libsmb2` can not read symlink attributes using `stat`, so if we get
-                // the related error, we simply open file as reparse point then use `fstat`.
-                let file = try SMB2FileHandle(path: path, .readOnly, options: .symlink, on: client)
-                defer { try? file.close() }
-                stat = try file.fstat()
-            }
+            let stat = try client.statWithLinkFallback(path)
             var result = [URLResourceKey: any Sendable]()
             let (_, fileName) = path.pathComponents
             let fullPath = path.trimmedPath
@@ -873,16 +864,7 @@ public class SMB2Manager: NSObject, NSSecureCoding, Codable, NSCopying, CustomRe
      */
     open func removeItem(atPath path: String, completionHandler: SimpleCompletionHandler) {
         with(completionHandler: completionHandler) { client in
-            let stat: smb2_stat_64
-            do {
-                stat = try client.stat(path)
-            } catch POSIXError.ENOLINK {
-                // `libsmb2` can not read symlink attributes using `stat`, so if we get
-                // the related error, we simply open file as reparse point then use `fstat`.
-                let file = try SMB2FileHandle(path: path, .readOnly, options: .symlink, on: client)
-                defer { try? file.close() }
-                stat = try file.fstat()
-            }
+            let stat = try client.statWithLinkFallback(path)
             switch stat.resourceType {
             case .directory:
                 try self.removeDirectory(client: client, path: path, recursive: true)
