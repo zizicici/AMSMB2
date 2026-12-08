@@ -250,10 +250,6 @@ extension SMB2Client {
         ntError.errno
     }
     
-    var maximumTransactionSize: Int {
-        (try? withThreadSafeContext { Int($0.pointee.max_transact_size) }) ?? 65535
-    }
-
     func whichEvents() throws -> Int16 {
         try withThreadSafeContext { Int16(truncatingIfNeeded: smb2_which_events($0)) }
     }
@@ -383,7 +379,7 @@ extension SMB2Client {
         defer { try? file.close() }
         let reparse = IOCtl.SymbolicLinkReparse(path: wireTarget, isRelative: !isAbsolute)
         do {
-            try file.fcntl(command: .setReparsePoint, args: reparse)
+            try file.setReparsePoint(reparse)
         } catch {
             // The exclusive create above made this file; without reparse
             // data it is an empty regular file, not a link. Mark it

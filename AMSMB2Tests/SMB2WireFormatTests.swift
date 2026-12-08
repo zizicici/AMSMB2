@@ -71,13 +71,29 @@ final class SMB2WireFormatTests: XCTestCase {
         XCTAssertEqual(blob.scanValue(offset: 16, as: UInt32.self), 1, "relative flag")
         XCTAssertEqual(blob.count, 20 + substitute.count + print.count, "8-byte reparse header + 12 bytes of fields + buffer")
 
-        // The encoder must satisfy its own decoder (the old length made this
-        // roundtrip impossible) and tolerate server padding on decode.
-        let roundtrip = try IOCtl.SymbolicLinkReparse(data: blob)
+        // Decode the Swift encoder’s output with the same C decoder used by readlink.
+        let roundtrip = try decodeLink(blob)
         XCTAssertEqual(roundtrip.substituteName, "target\\file.txt")
         XCTAssertEqual(roundtrip.isRelative, true)
         let padded = blob + Data(repeating: 0, count: 8)
-        XCTAssertEqual(try IOCtl.SymbolicLinkReparse(data: padded).substituteName, "target\\file.txt")
+        XCTAssertEqual(try decodeLink(padded).substituteName, "target\\file.txt")
+    }
+
+    private func decodeLink(_ data: Data) throws -> (substituteName: String, isRelative: Bool) {
+        let context = try XCTUnwrap(smb2_init_context())
+        defer { smb2_destroy_context(context) }
+        let memory = try XCTUnwrap(smb2_alloc_init(context, MemoryLayout<smb2_reparse_data_buffer>.size))
+        defer { smb2_free_data(context, memory) }
+        let reparse = memory.assumingMemoryBound(to: smb2_reparse_data_buffer.self)
+        var data = data
+        return try data.withUnsafeMutableBytes { buffer in
+            var vector = smb2_iovec(buf: buffer.bindMemory(to: UInt8.self).baseAddress, len: buffer.count, free: nil)
+            guard smb2_decode_reparse_data_buffer(context, memory, reparse, &vector) == 0 else {
+                throw POSIXError(.EINVAL)
+            }
+            let link = reparse.pointee.symlink
+            return (String(cString: try XCTUnwrap(link.subname)), link.flags & 1 != 0)
+        }
     }
 
     // MARK: int64Range must not trap on whole-file range expressions
@@ -149,7 +165,7 @@ final class SMB2WireFormatTests: XCTestCase {
         blob.append(value: 0 as UInt16)
         blob.append(value: 0 as UInt32)
         blob.append(Data(repeating: 0x41, count: 40))
-        XCTAssertThrowsError(try IOCtl.SymbolicLinkReparse(data: blob))
+        XCTAssertThrowsError(try decodeLink(blob))
 
         // count=14: PathBuffer is exactly one UTF-16 code unit ("A\0");
         // a name of that length at offset 0 is legitimate.
@@ -164,7 +180,7 @@ final class SMB2WireFormatTests: XCTestCase {
         ok.append(value: 0 as UInt32) // flags
         ok.append(Data([0x41, 0x00])) // PathBuffer
         ok.append(Data(repeating: 0, count: 38)) // padding past declared length
-        let decoded = try IOCtl.SymbolicLinkReparse(data: ok)
+        let decoded = try decodeLink(ok)
         XCTAssertEqual(decoded.substituteName, "A")
     }
 
@@ -183,7 +199,7 @@ final class SMB2WireFormatTests: XCTestCase {
         blob.append(value: 0 as UInt16)
         blob.append(value: 0 as UInt32)
         blob.append(Data(repeating: 0x41, count: 40)) // padding
-        XCTAssertThrowsError(try IOCtl.SymbolicLinkReparse(data: blob))
+        XCTAssertThrowsError(try decodeLink(blob))
     }
 
     // MARK: overallSize saturates instead of trapping

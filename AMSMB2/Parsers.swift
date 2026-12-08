@@ -10,11 +10,6 @@
 import Foundation
 import SMB2
 
-struct EmptyReply: DecodableResponse {
-    init(data _: Data) throws {}
-    init(_: SMB2Client, _: UnsafeMutableRawPointer?) throws {}
-}
-
 extension String {
     init(_: SMB2Client, _ dataPtr: UnsafeMutableRawPointer?) throws {
         self = try String(cString: dataPtr.unwrap().assumingMemoryBound(to: Int8.self))
@@ -91,49 +86,5 @@ struct SMB2FileID: RawRepresentable {
     init(_: SMB2Client, _ dataPtr: UnsafeMutableRawPointer?) throws {
         self.rawValue = try dataPtr.unwrap().assumingMemoryBound(to: smb2_create_reply.self).pointee
             .file_id
-    }
-}
-
-extension DecodableResponse {
-    init(_ client: SMB2Client, _ dataPtr: UnsafeMutableRawPointer?) throws {
-        let reply = try dataPtr.unwrap().assumingMemoryBound(to: smb2_ioctl_reply.self).pointee
-        guard reply.output_count > 0, let output = reply.output else {
-            self = try Self(data: .init())
-            return
-        }
-        // The copychunk family decodes into fixed-size structs; output_count still
-        // carries the raw wire length and would overrun the allocation when copied.
-        let decodedLength: Int
-        switch reply.ctl_code {
-        case UInt32(SMB2_FSCTL_SRV_REQUEST_RESUME_KEY):
-            decodedLength = Int(SMB2_SRV_COPYCHUNK_RESUME_KEY_SIZE)
-        case UInt32(SMB2_FSCTL_SRV_COPYCHUNK), UInt32(SMB2_FSCTL_SRV_COPYCHUNK_WRITE):
-            decodedLength = MemoryLayout<smb2_srv_copychunk_reply>.stride
-        case UInt32(SMB2_FSCTL_GET_REPARSE_POINT):
-            // The C side decodes this into a fixed-size struct regardless of
-            // the server's declared output_count.
-            decodedLength = MemoryLayout<smb2_reparse_data_buffer>.stride
-        default:
-            decodedLength = Int(clamping: reply.output_count)
-        }
-        let length = min(decodedLength, Int(clamping: reply.output_count))
-// Check memory validity in order to prevent crash on invalid pointers.
-// Best-effort only: msync() can also fail with ENOMEM for a buffer that ends
-// on the final page of a mapping, in which case a legitimate (but truncated)
-// response is silently replaced by empty data. That is the safe direction:
-// a bogus pointer never gets decoded.
-#if canImport(Darwin)
-        let pageSize = sysconf(_SC_PAGESIZE)
-        let base = UnsafeMutableRawPointer(bitPattern: (size_t(bitPattern: output) / pageSize) * pageSize)
-        // Cover the whole decoded range, not just the first page: a mapping
-        // can end between base+pageSize and base+length.
-        if msync(base, length, MS_ASYNC) != 0 {
-            self = try Self(data: .init())
-            return
-        }
-#endif
-        defer { try? client.withThreadSafeContext { smb2_free_data($0, output) } }
-        let data = Data(bytes: output, count: length)
-        self = try Self(data: data)
     }
 }

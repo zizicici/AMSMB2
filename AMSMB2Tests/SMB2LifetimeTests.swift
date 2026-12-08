@@ -254,7 +254,6 @@ final class SMB2LifetimeTests: XCTestCase {
                         _ = client.version
                         _ = client.errorString
                         _ = client.ntError
-                        _ = client.maximumTransactionSize
                         _ = client.customMirror
                     }
                 }

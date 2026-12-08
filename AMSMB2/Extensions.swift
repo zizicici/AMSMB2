@@ -301,10 +301,6 @@ extension Data {
         guard count >= offset + MemoryLayout<T>.size else { return nil }
         return T(littleEndian: withUnsafeBytes { $0.loadUnaligned(fromByteOffset: offset, as: T.self) })
     }
-
-    func scanInt<T: FixedWidthInteger & SendableMetatype>(offset: Int, as _: T.Type) -> Int? {
-        scanValue(offset: offset, as: T.self).map(Int.init)
-    }
 }
 
 extension CharacterSet {

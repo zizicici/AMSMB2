@@ -215,7 +215,7 @@ final class SMB2FileHandle: @unchecked Sendable {
     }
     
     func setInfo<T>(_ value: T, type: InfoType = .file, infoClass: InfoClass) throws {
-        try client.async_await_pdu(dataHandler: EmptyReply.init) {
+        try client.async_await_pdu {
             context, cbPtr -> UnsafeMutablePointer<smb2_pdu>? in
             var value = value
             // file_id is resolved here, under the context lock (the ioctl
@@ -451,41 +451,23 @@ final class SMB2FileHandle: @unchecked Sendable {
         return result
     }
 
-    @discardableResult
-    func fcntl<DataType: DataProtocol, R: DecodableResponse>(
-        command: IOCtl.Command, args: DataType = Data()
-    ) throws -> R {
-        defer { withExtendedLifetime(args) {} }
-        var inputBuffer = [UInt8](args)
-        return try inputBuffer.withUnsafeMutableBytes { buf in
-            // max_output_response is clamped like the C wrappers do, so
-            // SMB 2.0.2 servers with a small MaxTransactSize do not reject
-            // the request outright.
-            let maxOutputResponse = UInt32(
-                max(0, min(65_535, client.maximumTransactionSize - 8 - buf.count))
-            )
-            return try client.async_await_pdu(dataHandler: R.init) { context, cbPtr
-                -> UnsafeMutablePointer<smb2_pdu>? in
-                // file_id is resolved here, under the context lock (a capture
-                // list would read the ivar outside it): the teardown sweep
-                // and a concurrent close free file handles there.
-                var req = smb2_ioctl_request(
-                    ctl_code: command.rawValue,
-                    file_id: smb2_get_file_id(try self.handle.unwrap()).pointee,
-                    input_offset: 0, input_count: .init(buf.count),
-                    max_input_response: 0,
-                    output_offset: 0, output_count: UInt32(client.maximumTransactionSize),
-                    max_output_response: maxOutputResponse,
-                    flags: .init(SMB2_0_IOCTL_IS_FSCTL),
-                    input: buf.baseAddress
-                )
-                return smb2_cmd_ioctl_async(context, &req, SMB2Client.generic_handler, cbPtr)
-            }.data
+    func setReparsePoint(_ reparse: IOCtl.SymbolicLinkReparse) throws {
+        var input = Data(reparse.regions.joined())
+        // The IOCTL PDU borrows its input until the exchange completes.
+        _ = try input.withUnsafeMutableBytes { buffer in
+            try client.async_await_pdu(dataHandler: { client, replyPointer in
+                let reply = try replyPointer.unwrap().assumingMemoryBound(to: smb2_ioctl_reply.self)
+                try client.withThreadSafeContext { smb2_free_data($0, reply.pointee.output) }
+            }) { context, cbPtr in
+                var request = smb2_ioctl_request()
+                request.ctl_code = UInt32(SMB2_FSCTL_SET_REPARSE_POINT)
+                request.file_id = smb2_get_file_id(try self.handle.unwrap()).pointee
+                request.input_count = UInt32(buffer.count)
+                request.input = buffer.baseAddress
+                request.flags = UInt32(SMB2_0_IOCTL_IS_FSCTL)
+                return smb2_cmd_ioctl_async(context, &request, SMB2Client.generic_handler, cbPtr)
+            }
         }
-    }
-    
-    func fcntl<DataType: DataProtocol>(command: IOCtl.Command, args: DataType = Data()) throws {
-        let _: AnyDecodableResponse = try fcntl(command: command, args: args)
     }
 }
 
