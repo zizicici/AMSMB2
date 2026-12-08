@@ -512,8 +512,8 @@ final class SMB2RegressionTests: XCTestCase {
         // arc4random_buf on Darwin, getrandom/urandom on Linux.
         var first = [UInt8](repeating: 0, count: 32)
         var second = [UInt8](repeating: 0, count: 32)
-        XCTAssertEqual(smb2_random_bytes(&first, first.count), 0)
-        XCTAssertEqual(smb2_random_bytes(&second, second.count), 0)
+        XCTAssertEqual(smb2_random_bytes(&first, UInt32(first.count)), 0)
+        XCTAssertEqual(smb2_random_bytes(&second, UInt32(second.count)), 0)
         XCTAssertNotEqual(first, second)
         XCTAssertNotEqual(first, [UInt8](repeating: 0, count: 32))
     }

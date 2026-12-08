@@ -1,15 +1,17 @@
 # libsmb2 fork
 
-`Dependencies/libsmb2` tracks the `watermelon` branch of
+`Dependencies/libsmb2` tracks the `watermelon261208` branch of
 [zizicici/libsmb2](https://github.com/zizicici/libsmb2) (see `branch` in
-`.gitmodules`) — upstream master plus the staged lines (pr-b, the
+`.gitmodules`).
+
+## State after the November 2026 upstream sync
+
+At the time of this sync, the pin line was `watermelon` — upstream master plus the staged lines (pr-b, the
 codex-round fixes and #521's AES). The fork repo's `master` is a plain mirror of upstream
 [sahlberg/libsmb2](https://github.com/sahlberg/libsmb2) and never
 carries fork work; `amsmb2-fork-N` tags on the pin line mark reviewed
 pins — currently `amsmb2-fork-16`; the `watermelon` tip gets its tag
 after the current round's PR split is confirmed.
-
-## State after the November 2026 upstream sync
 
 Upstream absorbed most of the fork's line through #510, #511, #512,
 #515 (NameLength wrap + reply-encoder stride), #516 (compound
@@ -73,12 +75,8 @@ All libsmb2 changes happen in the standalone checkout
 `/Users/zici/Documents/GitHub/zizicici/libsmb2` (the review copy —
 `watermelon` is checked out there and other reviewers look at it).
 The `Dependencies/libsmb2` submodule directory is a read-only follower.
-The local config points the submodule at the standalone repo
-(`git config submodule.Dependencies/libsmb2.url <standalone path>`,
-overriding the GitHub url in `.gitmodules`, which stays correct for
-other clones), so `git submodule update --remote Dependencies/libsmb2`
-picks up even unpushed commits from it directly; commit the moved
-gitlink here afterwards. Never edit inside the submodule directory.
+Run `git submodule update --remote Dependencies/libsmb2` to fetch the
+configured branch from GitHub, then commit the updated gitlink here.
 
 ## Syncing with upstream
 

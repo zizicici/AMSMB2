@@ -38,6 +38,7 @@ let package = Package(
             path: "Dependencies",
             exclude: [
                 "libsmb2/lib/CMakeLists.txt",
+                "libsmb2/lib/sources.cmake",
                 "libsmb2/lib/libsmb2.syms",
                 "libsmb2/lib/Makefile.am",
                 "libsmb2/lib/Makefile.AMIGA",
