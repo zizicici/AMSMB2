@@ -123,7 +123,9 @@ public class SMB2Manager: NSObject, NSSecureCoding, Codable, NSCopying, CustomRe
         let state = clientState
         var c: [(label: String?, value: Any)] = []
 
-        c.append((label: "url", value: url))
+        var displayURL = URLComponents(url: url, resolvingAgainstBaseURL: true)
+        displayURL?.password = nil
+        c.append((label: "url", value: displayURL?.url?.absoluteString ?? url.host ?? ""))
         c.append((label: "isConnected", value: (state.client?.isActive ?? false)))
         c.append((label: "timeout", value: state.timeout))
         if !_domain.isEmpty { c.append((label: "domain", value: _domain)) }

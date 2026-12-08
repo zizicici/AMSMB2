@@ -192,6 +192,16 @@ final class SMB2RegressionTests: XCTestCase {
 
     // MARK: customMirror shows domain/workstation only when set, once each
 
+    func testDebugOutputRedactsURLPassword() throws {
+        let url = try XCTUnwrap(URL(string: "smb://user:sample%2Dsecret@server/share"))
+        let manager = try XCTUnwrap(SMB2Manager(url: url, credential: nil))
+        var output = manager.debugDescription
+        dump(manager, to: &output)
+        XCTAssertFalse(output.contains("secret"))
+        XCTAssertTrue(output.contains("server/share"))
+        XCTAssertEqual(manager.url, url)
+    }
+
     func test_customMirrorWorkstationAndDomain() {
         let empty = SMB2Manager(url: URL(string: "smb://127.0.0.1")!, credential: nil)!
         XCTAssertEqual(
