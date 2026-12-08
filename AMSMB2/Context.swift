@@ -523,8 +523,7 @@ extension SMB2Client {
             guard !ntStatus.deliversErrorReply else {
                 // Failed commands deliver a small smb2_error_reply where the caller expects
                 // its own reply struct; decoding it would read out of bounds. The payload
-                // is freed by smb2_free_pdu() (copychunk-format errors may leak a small
-                // output buffer; bounded and accepted).
+                // is freed by smb2_free_pdu(). Typed APIs handle any separately owned output.
                 return
             }
             dataHandler?(commandData)

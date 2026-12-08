@@ -402,8 +402,12 @@ final class SMB2FileHandle: @unchecked Sendable {
     func copyChunks(_ chunks: [smb2_srv_copychunk], resumeKey: smb2_srv_copychunk_resume_key) throws {
         _ = try withUnsafePointer(to: resumeKey) { keyPtr in
             try chunks.withUnsafeBufferPointer { buffer in
-                try client.async_await(dataHandler: { client, ptr in
-                    try client.withThreadSafeContext { smb2_free_data($0, ptr) }
+                try client.async_await(dataHandler: { _, ptr in
+                    guard let reply = ptr?.assumingMemoryBound(to: smb2_srv_copychunk_reply.self).pointee,
+                          reply.chunks_written == chunks.count,
+                          UInt64(reply.total_bytes_written) == chunks.reduce(UInt64(0), { $0 + UInt64($1.length) }) else {
+                        throw POSIXError(.ioError, description: "Server did not confirm the complete copy.")
+                    }
                 }) { context, cbPtr -> Int32 in
                     guard let handle = try? handle.unwrap() else {
                         return -Int32(POSIXErrorCode.EIO.rawValue)
@@ -411,7 +415,11 @@ final class SMB2FileHandle: @unchecked Sendable {
                     return smb2_copychunk_async(
                         context, UInt32(SMB2_FSCTL_SRV_COPYCHUNK), keyPtr, handle,
                         buffer.baseAddress, UInt32(chunks.count),
-                        SMB2Client.generic_handler, cbPtr
+                        { smb, status, output, callback in
+                            // This typed C API transfers output ownership even on a limit error.
+                            defer { smb2_free_data(smb, output) }
+                            SMB2Client.generic_handler(smb, status, output, callback)
+                        }, cbPtr
                     )
                 }
             }
