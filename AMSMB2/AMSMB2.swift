@@ -836,7 +836,7 @@ public class SMB2Manager: NSObject, NSSecureCoding, Codable, NSCopying, CustomRe
         with(completionHandler: completionHandler) { client in
             do {
                 try client.unlink(path)
-            } catch POSIXError.ENOLINK, POSIXError.ENETRESET {
+            } catch POSIXError.ENOLINK {
                 // Try to remove file as a symbolic link.
                 try client.unlink(path, type: .link)
             }
