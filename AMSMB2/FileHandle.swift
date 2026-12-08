@@ -176,28 +176,19 @@ final class SMB2FileHandle: @unchecked Sendable {
     }
 
     func close() throws {
-        // Nil the ivar under the context lock: every op resolves `handle`
-        // inside its locked setup closure, so a concurrent op either sees
-        // nil and fails fast, or finishes its exchange before this close
-        // frees the handle. There is no window where an op holds a pointer
-        // the close path already freed.
-        let handle: OpaquePointer?
-        do {
-            handle = try client.withThreadSafeContext { _ in
-                defer { self.handle = nil }
-                return self.handle
-            }
-        } catch {
-            // The context is already destroyed: nothing can race the ivar,
-            // and the destroy sweep has freed the handle itself.
+        try client.withLockedContext { context in
+            guard let handle = self.handle else { return }
             self.handle = nil
-            return
-        }
-        guard let handle else { return }
-        // Keep close on the same async_await lifecycle as every other op; the sync
-        // smb2_close() wrapper would run its own poll loop while we hold the context lock.
-        _ = try? client.async_await { context, cbPtr -> Int32 in
-            smb2_close_async(context, handle, SMB2Client.generic_handler, cbPtr)
+            guard context != nil else { return } // The destroy sweep already owns the handle.
+            do {
+                _ = try client.async_await { context, cbPtr in
+                    smb2_close_async(context, handle, SMB2Client.generic_handler, cbPtr)
+                }
+            } catch {
+                // A rejected or unconfirmed CLOSE must not leave a live session holding the file.
+                client.destroyContext()
+                throw error
+            }
         }
     }
 

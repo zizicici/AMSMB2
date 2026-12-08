@@ -661,6 +661,7 @@ public class SMB2Manager: NSObject, NSSecureCoding, Codable, NSCopying, CustomRe
                 if word.isEmpty { word = .normal }
             }
             try file.set(stat: stat, attributes: word)
+            try file.close()
         }
     }
     
@@ -1872,6 +1873,7 @@ extension SMB2Manager {
             }
             offset += UInt64(length)
         }
+        try fileDest.close()
         return shouldContinue ? size : nil
     }
 
@@ -1899,6 +1901,7 @@ extension SMB2Manager {
             }
         }
         try fileWrite.fsync()
+        try fileWrite.close()
         return cancelled ? nil : written
     }
 
@@ -2032,6 +2035,7 @@ extension SMB2Manager {
         }
 
         try file.fsync()
+        try file.close()
     }
 }
 

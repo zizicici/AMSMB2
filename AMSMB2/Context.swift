@@ -77,13 +77,17 @@ final class SMB2Client: CustomReflectable, @unchecked Sendable {
     func withThreadSafeContext<R>(_ handler: (UnsafeMutablePointer<smb2_context>) throws -> R)
         throws -> R
     {
+        try withLockedContext { context in
+            guard let context else {
+                throw POSIXError(.socketNotConnected, description: "SMB2 context is already destroyed.")
+            }
+            return try handler(context)
+        }
+    }
+
+    func withLockedContext<R>(_ handler: (UnsafeMutablePointer<smb2_context>?) throws -> R) rethrows -> R {
         _context_lock.lock()
-        defer {
-            _context_lock.unlock()
-        }
-        guard let context else {
-            throw POSIXError(.socketNotConnected, description: "SMB2 context is already destroyed.")
-        }
+        defer { _context_lock.unlock() }
         return try handler(context)
     }
 
@@ -424,6 +428,7 @@ extension SMB2Client {
             try? file.setInfo(smb2_file_disposition_info(delete_pending: 1), infoClass: .disposition)
             throw error
         }
+        try file.close()
     }
 }
 
@@ -457,6 +462,7 @@ extension SMB2Client {
             )
             defer { try? file.close() }
             try file.setInfo(smb2_file_disposition_info(delete_pending: 1), infoClass: .disposition)
+            try file.close()
         default:
             preconditionFailure("Not supported file type.")
         }
