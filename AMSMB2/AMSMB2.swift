@@ -71,7 +71,7 @@ public class SMB2Manager: NSObject, NSSecureCoding, Codable, NSCopying, CustomRe
     fileprivate var _workstation: String
     fileprivate let _user: String
     fileprivate let _password: String
-    fileprivate let q: DispatchQueue
+    let q: DispatchQueue
     private let configuredTimeout: SMB2Client.Timeout
 
     fileprivate let connectLock = NSLock()
@@ -357,11 +357,13 @@ public class SMB2Manager: NSObject, NSSecureCoding, Codable, NSCopying, CustomRe
                     }
                     self.operationLock.unlock()
                 }
-                self.connectLock.lock()
-                defer { self.connectLock.unlock() }
-                let client = self.client
-                self.setClient(nil, encrypted: false)
-                try client?.disconnect()
+                do {
+                    self.connectLock.lock()
+                    defer { self.connectLock.unlock() }
+                    let client = self.client
+                    self.setClient(nil, encrypted: false)
+                    try client?.disconnect()
+                }
                 completionHandler?(nil)
             } catch {
                 completionHandler?(error)
@@ -623,7 +625,7 @@ public class SMB2Manager: NSObject, NSSecureCoding, Codable, NSCopying, CustomRe
             }
         } catch {
             // Same contract as everywhere else: never synchronous.
-            queue { completionHandler?(error) }
+            q.async { completionHandler?(error) }
             return
         }
 
@@ -1176,7 +1178,7 @@ public class SMB2Manager: NSObject, NSSecureCoding, Codable, NSCopying, CustomRe
             // The class documents that completions run on the internal queue;
             // calling back synchronously on the caller's thread deadlocks
             // users who rely on that (e.g. dispatch_sync back into it).
-            queue {
+            q.async {
                 completionHandler?(POSIXError(.invalidArgument, description: "Offset must not be negative."))
             }
             return
@@ -1594,16 +1596,20 @@ public class SMB2Manager: NSObject, NSSecureCoding, Codable, NSCopying, CustomRe
 }
 
 extension SMB2Manager {
-    func queue(_ closure: @Sendable @escaping () -> Void) {
+    private func perform<T>(
+        _ operation: @Sendable @escaping () throws -> T,
+        completion: @Sendable @escaping (Result<T, any Error>) -> Void
+    ) {
         operationLock.lock()
         operationCount += 1
         operationLock.unlock()
         q.async {
-            closure()
+            let result = Result(catching: operation)
             self.operationLock.lock()
             self.operationCount -= 1
             self.operationLock.broadcast()
             self.operationLock.unlock()
+            completion(result)
         }
     }
 
@@ -1650,12 +1656,10 @@ extension SMB2Manager {
     private func with(
         completionHandler: SimpleCompletionHandler, handler: @Sendable @escaping () throws -> Void
     ) {
-        queue {
-            do {
-                try handler()
-                completionHandler?(nil)
-            } catch {
-                completionHandler?(error)
+        perform(handler) { result in
+            switch result {
+            case .success: completionHandler?(nil)
+            case let .failure(error): completionHandler?(error)
             }
         }
     }
@@ -1664,13 +1668,8 @@ extension SMB2Manager {
         completionHandler: SimpleCompletionHandler,
         handler: @Sendable @escaping (_ client: SMB2Client) throws -> Void
     ) {
-        queue {
-            do {
-                try handler(self.client.unwrap())
-                completionHandler?(nil)
-            } catch {
-                completionHandler?(error)
-            }
+        with(completionHandler: completionHandler) {
+            try handler(self.client.unwrap())
         }
     }
 
@@ -1678,33 +1677,19 @@ extension SMB2Manager {
         completionHandler: @Sendable @escaping (Result<T, any Error>) -> Void,
         handler: @Sendable @escaping (_ client: SMB2Client) throws -> T
     ) {
-        queue {
-            completionHandler(
-                .init(catching: { () -> T in
-                    try handler(self.client.unwrap())
-                })
-            )
-        }
+        perform({ try handler(self.client.unwrap()) }, completion: completionHandler)
     }
 
     private func with<T>(
         shareName: String, encrypted: Bool, completionHandler: @Sendable @escaping (Result<T, any Error>) -> Void,
         handler: @Sendable @escaping (_ client: SMB2Client) throws -> T
     ) {
-        queue {
-            do {
-                // An unpublished connection: the IPC$ client used for share
-                // enumeration must not clobber (and tear down) whatever share
-                // connection this manager is currently holding.
-                let client = try self.connect(shareName: shareName, encrypted: encrypted)
-                defer { try? client.disconnect() }
-
-                let result = try handler(client)
-                completionHandler(.success(result))
-            } catch {
-                completionHandler(.failure(error))
-            }
-        }
+        perform({
+            // The unpublished IPC$ connection belongs to this operation.
+            let client = try self.connect(shareName: shareName, encrypted: encrypted)
+            defer { try? client.disconnect() }
+            return try handler(client)
+        }, completion: completionHandler)
     }
 }
 

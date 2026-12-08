@@ -82,6 +82,30 @@ class SMB2ManagerTests: XCTestCase, @unchecked Sendable {
         try await smb.connectShare(name: share, encrypted: encrypted)
     }
 
+    func testCompletionCanWaitForGracefulDisconnectAndReconnect() async throws {
+        let smb = SMB2Manager(url: server, credential: credential)!
+        let name = share
+        try await smb.connectShare(name: name)
+        let done = expectation(description: "reentrant completions")
+        smb.echo { error in
+            XCTAssertNil(error)
+            let disconnected = DispatchSemaphore(value: 0)
+            smb.disconnectShare(gracefully: true) { error in
+                XCTAssertNil(error)
+                let connected = DispatchSemaphore(value: 0)
+                smb.connectShare(name: name) { error in
+                    XCTAssertNil(error)
+                    connected.signal()
+                }
+                XCTAssertEqual(connected.wait(timeout: .now() + 5), .success)
+                disconnected.signal()
+            }
+            XCTAssertEqual(disconnected.wait(timeout: .now() + 10), .success)
+            done.fulfill()
+        }
+        await fulfillment(of: [done], timeout: 15)
+    }
+
     func testAutomaticEncryptionWhenRequired() async throws {
         guard let requiredShare = ProcessInfo.processInfo.environment["SMB_ENCRYPTION_REQUIRED_SHARE"] else {
             throw XCTSkip("Set SMB_ENCRYPTION_REQUIRED_SHARE to a share that requires encryption.")

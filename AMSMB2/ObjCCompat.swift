@@ -415,7 +415,7 @@ extension SMB2Manager {
         guard offset >= 0 else {
             // Keep the documented "completions run on the internal queue"
             // contract even on the validation-failure path.
-            queue {
+            q.async {
                 completionHandler(nil, POSIXError(.invalidArgument, description: "Invalid content offset."))
             }
             return
