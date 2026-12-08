@@ -264,20 +264,14 @@ final class SMB2FileHandle: @unchecked Sendable {
         }
     }
 
-    var maxReadSize: Int {
-        // 0 fallback (destroyed context) instead of -1: callers allocate buffers
-        // from this value and a negative count would trap.
-        max(0, (try? Int(client.withThreadSafeContext(smb2_get_max_read_size))) ?? 0)
-    }
-
     /// Chunk used when the server negotiated no sizes (zero): a single-credit
     /// amount, since the C layer bounds such requests by credits instead of by
     /// a negotiated size — never zero, which read loops would read as EOF.
     private static let unnegotiatedChunkSize = 64 * 1024
 
-    /// This value allows softer streaming
     var optimizedReadSize: Int {
-        maxReadSize > 0 ? maxReadSize : Self.unnegotiatedChunkSize
+        let size = (try? client.withThreadSafeContext(smb2_get_max_read_size)) ?? 0
+        return size > 0 ? Int(clamping: size) : Self.unnegotiatedChunkSize
     }
 
     @discardableResult
@@ -294,7 +288,7 @@ final class SMB2FileHandle: @unchecked Sendable {
             length <= UInt32.max, "Length bigger than UInt32.max can't be handled by libsmb2."
         )
 
-        let count = length > 0 ? length : max(1, optimizedReadSize)
+        let count = length > 0 ? length : optimizedReadSize
         var buffer = Data(repeating: 0, count: count)
         let result = try buffer.withUnsafeMutableBytes { buffer in
             try client.async_await { context, cbPtr -> Int32 in
@@ -312,7 +306,7 @@ final class SMB2FileHandle: @unchecked Sendable {
             length <= UInt32.max, "Length bigger than UInt32.max can't be handled by libsmb2."
         )
 
-        let count = length > 0 ? length : max(1, optimizedReadSize)
+        let count = length > 0 ? length : optimizedReadSize
         var buffer = Data(repeating: 0, count: count)
         let result = try buffer.withUnsafeMutableBytes { buffer in
             try client.async_await { context, cbPtr -> Int32 in
@@ -327,12 +321,9 @@ final class SMB2FileHandle: @unchecked Sendable {
         return Data(buffer.prefix(Int(result)))
     }
 
-    var maxWriteSize: Int {
-        max(0, (try? Int(client.withThreadSafeContext(smb2_get_max_write_size))) ?? 0)
-    }
-
     var optimizedWriteSize: Int {
-        maxWriteSize > 0 ? maxWriteSize : Self.unnegotiatedChunkSize
+        let size = (try? client.withThreadSafeContext(smb2_get_max_write_size)) ?? 0
+        return size > 0 ? Int(clamping: size) : Self.unnegotiatedChunkSize
     }
 
     func write<DataType: DataProtocol>(data: DataType) throws -> Int {

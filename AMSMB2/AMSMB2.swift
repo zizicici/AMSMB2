@@ -1865,7 +1865,7 @@ extension SMB2Manager {
         let sourceKey = try fileSource.requestResumeKey()
         // MS-SMB2 caps a single SRV_COPYCHUNK at 1 MiB regardless of the
         // negotiated write size.
-        let chunkSize = min(max(1, fileSource.optimizedWriteSize), 1_048_576)
+        let chunkSize = min(fileSource.optimizedWriteSize, 1_048_576)
         let fileDest = try SMB2FileHandle(forCreatingIfNotExistsAtPath: toPath, on: client)
         defer { try? fileDest.close() }
         var shouldContinue = true
@@ -1988,14 +1988,6 @@ extension SMB2Manager {
         if let offset {
             try client.resize(toPath, to: .init(offset))
             file = try SMB2FileHandle(forOutputAtPath: toPath, on: client)
-            // The function-wide defer below is not registered yet; close the
-            // handle here if the seek fails so it cannot leak.
-            do {
-                try file.seek(offset: offset, from: .start)
-            } catch {
-                try? file.close()
-                throw error
-            }
         } else if overwrite {
             file = try SMB2FileHandle(forOverwritingOrCreatingAtPath: toPath, on: client)
         } else {
@@ -2004,7 +1996,7 @@ extension SMB2Manager {
         // Cap the segment buffer: a chunk larger than the negotiated write
         // size would be allocated in full per segment while the server only
         // accepts negotiated-size writes anyway.
-        let chunkSize = min(chunkSize > 0 ? chunkSize : max(1, file.optimizedWriteSize), 16 << 20)
+        let chunkSize = min(chunkSize > 0 ? chunkSize : file.optimizedWriteSize, 16 << 20)
         var totalWritten: UInt64 = 0
 
         defer { try? file.close() }
@@ -2014,17 +2006,8 @@ extension SMB2Manager {
                 if segment.isEmpty {
                     break
                 }
-                // Short writes are legal: libsmb2 caps each Write at the
-                // negotiated size. Keep writing the remainder.
-                var segmentOffset = 0
-                while segmentOffset < segment.count {
-                    let written = try file.write(
-                        toAbsoluteOffset: UInt64(offset ?? 0) + totalWritten,
-                        data: segment.dropFirst(segmentOffset)
-                    )
-                    segmentOffset += written
-                    totalWritten += UInt64(written)
-                }
+                let written = try file.write(toAbsoluteOffset: UInt64(offset ?? 0) + totalWritten, data: segment)
+                totalWritten += UInt64(written)
 
                 if let shouldContinue = progress?(Int64(totalWritten)), !shouldContinue {
                     break
@@ -2104,10 +2087,9 @@ final class SMB2StreamReadCursor: @unchecked Sendable {
                 finish()
                 return nil
             }
-            let chunk = data.prefix(Int(clamping: upperBound - offset))
             offset += Int64(data.count)
             if offset >= upperBound { finish() }
-            return chunk
+            return data
         } catch {
             finish()
             throw error
