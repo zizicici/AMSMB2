@@ -36,7 +36,6 @@ final class SMB2Directory: Collection {
             // Entry names point into the directory handle, so they are
             // copied into Swift strings before it is closed.
             defer { smb2_closedir(context, dir) }
-            smb2_rewinddir(context, dir)
             var entries = [SMB2DirectoryEntry]()
             while let entry = smb2_readdir(context, dir)?.pointee {
                 guard let name = entry.name else { continue }

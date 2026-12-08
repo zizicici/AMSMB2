@@ -21,7 +21,7 @@ extension Array where Element == SMB2Share {
         defer { try? client.withThreadSafeContext { smb2_free_data($0, dataPtr) } }
         let reply = try dataPtr.unwrap().assumingMemoryBound(to: smb2_share_enum_reply.self).pointee
         // The wrapper only requests level-1 enumeration.
-        guard reply.level == SMB2_SHARE_INFO_1.rawValue, let info = reply.share_info.info_1 else {
+        guard let info = reply.share_info.info_1 else {
             self = []
             return
         }
