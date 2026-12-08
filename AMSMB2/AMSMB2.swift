@@ -1308,6 +1308,8 @@ public class SMB2Manager: NSObject, NSSecureCoding, Codable, NSCopying, CustomRe
      Copy file contents to a new location. With reporting progress per negotiated I/O chunk.
 
      - Note: This operation consists downloading and uploading file.
+       Directory copies can return `ENOTSUP` when the server cannot identify the destination
+       parent through normalized names or the IDs of its ancestors.
 
      - Parameters:
        - atPath: path of file to be copied from.
@@ -1338,6 +1340,9 @@ public class SMB2Manager: NSObject, NSSecureCoding, Codable, NSCopying, CustomRe
     /**
      Copy files to a new location. Server-side copy: progress is reported per copy chunk (at most 1 MiB each, per MS-SMB2's SRV_COPYCHUNK limit).
 
+     Directory copies can return `ENOTSUP` when the server cannot identify the destination
+     parent through normalized names or the IDs of its ancestors.
+
      - Parameters:
        - atPath: path of file to be copied from.
        - toPath: path of new file to be copied to. Must not already exist.
@@ -1362,6 +1367,9 @@ public class SMB2Manager: NSObject, NSSecureCoding, Codable, NSCopying, CustomRe
 
     /**
      Copy files to a new location. Server-side copy: progress is reported per copy chunk (at most 1 MiB each, per MS-SMB2's SRV_COPYCHUNK limit).
+
+     Directory copies can return `ENOTSUP` when the server cannot identify the destination
+     parent through normalized names or the IDs of its ancestors.
 
      - Parameters:
        - atPath: path of file to be copied from.
@@ -1781,10 +1789,9 @@ extension SMB2Manager {
     ) throws {
         let stat = try client.stat(path)
         if stat.isDirectory {
-            try client.mkdir(toPath)
-
-            let list = try listDirectory(client: client, path: path, recursive: recursive)
-                .sortedByPath(.orderedAscending)
+            let list = try SMB2CopyDirectory.prepare(from: path, to: toPath, on: client) {
+                try listDirectory(client: client, path: path, recursive: recursive).sortedByPath(.orderedAscending)
+            }
             let overallSize = list.overallSize
             let sourceDepth = path.smbPathComponents.count
 

@@ -921,6 +921,22 @@ class SMB2ManagerTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(copiedB, Data([0x02, 0x03]))
     }
 
+    func testCopyIntoDescendantLeavesSourceUntouched() async throws {
+        let smb = SMB2Manager(url: server, credential: credential)!
+        try await smb.connectShare(name: share)
+        let root = folderName(postfix: UUID().uuidString)
+        try await smb.createDirectory(atPath: root)
+        addTeardownBlock { try? await smb.removeItem(atPath: root) }
+        do {
+            try await smb.copyItem(atPath: "/" + root, toPath: root + "/new", recursive: true, progress: nil)
+            XCTFail("Unexpectedly copied a directory into itself")
+        } catch {
+            XCTAssertEqual((error as NSError).code, Int(EINVAL))
+        }
+        let contents = try await smb.contentsOfDirectory(atPath: root)
+        XCTAssertTrue(contents.isEmpty)
+    }
+
     func testRecursiveCopyWithAbsoluteAndMixedSeparators() async throws {
         let smb = SMB2Manager(url: server, credential: credential)!
         try await smb.connectShare(name: share, encrypted: encrypted)
@@ -940,6 +956,34 @@ class SMB2ManagerTests: XCTestCase, @unchecked Sendable {
         }
         let contents = try await smb.contentsOfDirectory(atPath: root)
         XCTAssertEqual(Set(contents.compactMap(\.name)), ["source", "copy0", "copy1"])
+    }
+
+    func testCopyDirectoryWithVerifiedAncestors() async throws {
+        let smb = SMB2Manager(url: server, credential: credential)!
+        try await smb.connectShare(name: share, encrypted: encrypted)
+        let root = folderName(postfix: UUID().uuidString)
+        try await smb.createDirectory(atPath: root)
+        addTeardownBlock { try? await smb.removeItem(atPath: root) }
+        let source = root + "/source"
+        let parent = root + "/other/deep"
+        for directory in [source, root + "/other", parent] { try await smb.createDirectory(atPath: directory) }
+        let client = try XCTUnwrap(smb.client)
+        let sourceID = try client.stat(source).smb2_ino
+        let parentID = try client.stat(parent).smb2_ino
+        let destination = parent + "/copy"
+        do {
+            try SMB2CopyDirectory.createWithVerifiedAncestors(destination, parentPath: parent, parentID: parentID,
+                                                             sourceID: sourceID, on: client)
+        } catch POSIXError.ENOTSUP {
+            XCTAssertThrowsError(try client.stat(destination))
+            throw XCTSkip("The server does not expose parent directory IDs.")
+        }
+        XCTAssertTrue(try client.stat(destination).isDirectory)
+        let ancestorID = try client.stat(root + "/other").smb2_ino
+        XCTAssertThrowsError(try SMB2CopyDirectory.createWithVerifiedAncestors(
+            parent + "/nested", parentPath: parent, parentID: parentID, sourceID: ancestorID, on: client
+        )) { XCTAssertEqual(($0 as NSError).code, Int(EINVAL)) }
+        XCTAssertThrowsError(try client.stat(parent + "/nested"))
     }
 
     func testDeprecatedCopyContentsOfItemCopiesEveryFile() async throws {

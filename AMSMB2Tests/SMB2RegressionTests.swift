@@ -25,6 +25,25 @@ import Atomics
 import SMB2
 
 final class SMB2RegressionTests: XCTestCase {
+    func testCopyParentIdentifiesOnlyKnownDirectories() {
+        let directory: [URLResourceKey: any Sendable] = [.isDirectoryKey: NSNumber(value: true),
+                                                         .documentIdentifierKey: NSNumber(value: 27)]
+        let file: [URLResourceKey: any Sendable] = [.isDirectoryKey: NSNumber(value: false),
+                                                    .documentIdentifierKey: NSNumber(value: 33)]
+        let contents = [directory, file]
+        XCTAssertTrue(SMB2CopyDirectory.isListed(11, sourceID: 11, contents: contents))
+        XCTAssertTrue(SMB2CopyDirectory.isListed(27, sourceID: 11, contents: contents))
+        XCTAssertFalse(SMB2CopyDirectory.isListed(33, sourceID: 11, contents: contents))
+        XCTAssertFalse(SMB2CopyDirectory.isListed(0, sourceID: 0, contents: contents))
+    }
+
+    func testCopyParentComparesServerNamesAsUTF16Components() {
+        XCTAssertTrue(SMB2CopyDirectory.contains(["Long Source"], ["Long Source", "deep"]))
+        XCTAssertFalse(SMB2CopyDirectory.contains(["Long Source"], ["LONG SOURCE", "deep"]))
+        XCTAssertFalse(SMB2CopyDirectory.contains(["Long Source"], ["Long Source 2"]))
+        XCTAssertFalse(SMB2CopyDirectory.contains(["é"], ["e\u{301}"]))
+    }
+
     // MARK: contents(atPath:range:) must fail fast when not connected
 
     func test_contentsAsyncStreamFailsWhenNotConnected() {

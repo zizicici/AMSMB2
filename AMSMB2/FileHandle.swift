@@ -222,6 +222,42 @@ final class SMB2FileHandle: @unchecked Sendable {
         }
         return st
     }
+
+    /// The server expands short names and returns the spelling stored on disk.
+    func normalizedDirectoryPath() throws -> [String]? {
+        let (status, name) = try client.async_await_pdu(dataHandler: { client, data -> String? in
+            guard let data else { return nil }
+            let reply = data.assumingMemoryBound(to: smb2_query_info_reply.self).pointee
+            return try client.withThreadSafeContext { context in
+                defer { smb2_free_data(context, reply.output_buffer) }
+                let info = try reply.output_buffer.unwrap().assumingMemoryBound(to: smb2_file_name_info.self).pointee
+                guard reply.output_buffer_length >= 4, info.file_name_length <= reply.output_buffer_length - 4
+                else { throw POSIXError(.EIO) }
+                // Samba can return a successful response with an empty name for the share root.
+                guard info.file_name_length != 0 else { return nil }
+                guard let name = info.name else { throw POSIXError(.EIO) }
+                return String(cString: name)
+            }
+        }) { context, callback in
+            var request = smb2_query_info_request()
+            request.info_type = UInt8(SMB2_0_INFO_FILE)
+            request.file_info_class = UInt8(SMB2_FILE_NORMALIZED_NAME_INFORMATION)
+            request.file_id = smb2_get_file_id(try self.handle.unwrap()).pointee
+            request.output_buffer_length = 65_536
+            return smb2_cmd_query_info_async(context, &request, { smb, status, data, callback in
+                switch UInt32(bitPattern: status) {
+                case SMB2_STATUS_INVALID_INFO_CLASS, SMB2_STATUS_INVALID_PARAMETER, SMB2_STATUS_NOT_SUPPORTED,
+                     SMB2_STATUS_NOT_IMPLEMENTED, SMB2_STATUS_INVALID_DEVICE_REQUEST:
+                    SMB2Client.generic_handler(smb, 0, nil, callback)
+                default:
+                    SMB2Client.generic_handler(smb, status, data, callback)
+                }
+            }, callback)
+        }
+        guard status == SMB2_STATUS_SUCCESS else { throw POSIXError(.EIO) }
+        guard let name, name.hasPrefix("\\") || name.hasPrefix("/") else { return nil }
+        return name.smbPathComponents
+    }
     
     func setInfo<T>(_ value: T, type: InfoType = .file, infoClass: InfoClass) throws {
         try client.async_await_pdu {
