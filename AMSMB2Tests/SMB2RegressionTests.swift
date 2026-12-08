@@ -116,6 +116,55 @@ final class SMB2RegressionTests: XCTestCase {
 
     // MARK: AsyncInputStream bridges async producers with blocking semantics
 
+    func testUploadReleasesOrdinarySourceSlicesBeforeTheFirstRead() {
+        let (source, producer) = AsyncStream<Data>.makeStream()
+        let stream = AsyncInputStream(stream: source)
+        let released = expectation(description: "Both producer allocations released")
+        released.expectedFulfillmentCount = 2
+        func publish(_ length: Int, value: UInt8) {
+            let size = 8 << 20
+            let bytes = UnsafeMutableRawPointer.allocate(byteCount: size, alignment: 16)
+            bytes.initializeMemory(as: UInt8.self, repeating: value, count: length)
+            let owner = Data(bytesNoCopy: bytes, count: size, deallocator: .custom { pointer, _ in
+                pointer.deallocate()
+                released.fulfill()
+            })
+            producer.yield(owner.prefix(length))
+        }
+        stream.open()
+        defer { stream.close() }
+        publish(3 << 20, value: 42)
+        publish(2 << 20, value: 43) // waits for space in the 4 MiB ring
+        producer.finish()
+        wait(for: [released], timeout: 5)
+        var received = [UInt8](repeating: 0, count: 3 << 20)
+        XCTAssertEqual(stream.read(&received, maxLength: received.count), 3 << 20)
+        XCTAssertEqual(received.last, 42)
+        XCTAssertEqual(stream.read(&received, maxLength: received.count), 2 << 20)
+        XCTAssertEqual(received[(2 << 20) - 1], 43)
+    }
+
+    func testUploadBufferRemainsBoundedAndPreservesBytesWhenWrapped() {
+        let mark = 64 * 1024
+        var buffer = SMB2UploadBuffer(highWaterMark: mark)
+        var expected = (0..<(mark / 2)).map(UInt8.init(truncatingIfNeeded:))
+        buffer.append(Data(expected))
+        var received = [UInt8](repeating: 0, count: 4093)
+        // A chunk size that does not divide the capacity repeatedly straddles its end.
+        for index in 0..<128 {
+            XCTAssertEqual(buffer.read(into: &received, maxLength: received.count).count, received.count)
+            XCTAssertTrue(expected.prefix(received.count).elementsEqual(received))
+            expected.removeFirst(received.count)
+            // Grow once while unread data spans both ends of the original storage.
+            let chunkSize = received.count + (index == 13 ? mark / 2 : 0)
+            let chunk = Data(repeating: UInt8(index), count: chunkSize)
+            buffer.append(chunk)
+            expected.append(contentsOf: chunk)
+            XCTAssertEqual(buffer.count, expected.count)
+            XCTAssertLessThanOrEqual(buffer.capacity, mark)
+        }
+    }
+
     func test_AsyncInputStreamReadWaitsForFirstChunk() {
         let base = AsyncStream<Data> { continuation in
             Task {
@@ -202,15 +251,29 @@ final class SMB2RegressionTests: XCTestCase {
         let oversized = 5 << 20
         let first = ManagedAtomic(true)
         let nextPull = DispatchSemaphore(value: 0)
+        let (chunks, publisher) = AsyncStream<Data>.makeStream()
         let base = AsyncStream<Data>(unfolding: {
             if first.exchange(false, ordering: .relaxed) {
-                return Data(repeating: 0x41, count: oversized)
+                var iterator = chunks.makeAsyncIterator()
+                return await iterator.next()
             }
             nextPull.signal()
             return nil
         })
         let stream = AsyncInputStream(stream: base)
         stream.open()
+        let released = DispatchSemaphore(value: 0)
+        do {
+            let bytes = UnsafeMutableRawPointer.allocate(byteCount: oversized, alignment: 16)
+            bytes.initializeMemory(as: UInt8.self, repeating: 0x41, count: oversized)
+            publisher.yield(Data(bytesNoCopy: bytes, count: oversized, deallocator: .custom { [weak stream] pointer, _ in
+                pointer.deallocate()
+                // An upstream owner can call back into the stream during release.
+                XCTAssertNotNil(stream?.streamStatus)
+                released.signal()
+            }))
+            publisher.finish()
+        }
         let finished = expectation(description: "oversized chunk fully read")
         DispatchQueue.global().async {
             defer {
@@ -220,6 +283,7 @@ final class SMB2RegressionTests: XCTestCase {
             var buffer = [UInt8](repeating: 0, count: 64 * 1024)
             let initial = stream.read(&buffer, maxLength: 1)
             XCTAssertEqual(initial, 1)
+            XCTAssertEqual(released.wait(timeout: .now()), .timedOut)
             XCTAssertEqual(nextPull.wait(timeout: .now() + 0.15), .timedOut,
                            "Do not pull another element while the oversized allocation is resident")
             var total = initial
@@ -232,6 +296,7 @@ final class SMB2RegressionTests: XCTestCase {
                 total += count
             }
             XCTAssertEqual(total, oversized)
+            XCTAssertEqual(released.wait(timeout: .now() + 2), .success)
         }
         wait(for: [finished], timeout: 10)
     }

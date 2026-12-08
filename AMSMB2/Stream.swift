@@ -111,9 +111,87 @@ extension AsyncThrowingStream where Element == Data, Failure == any Error {
 
 }
 
-/// Prefetch pauses once this many bytes are buffered, so a fast producer
-/// cannot grow an AsyncInputStream's buffer without bound.
-private let asyncInputStreamHighWaterMark = 4 << 20
+/// A ring for ordinary chunks. An oversized element occupies the buffer by
+/// itself until drained, without being copied into a second allocation.
+struct SMB2UploadBuffer {
+    let highWaterMark: Int
+    private var storage = Data()
+    private var start = 0
+    private(set) var count = 0
+    var capacity: Int { storage.count }
+
+    init(highWaterMark: Int = 4 << 20) {
+        self.highWaterMark = highWaterMark
+    }
+
+    func hasSpace(for nextCount: Int?) -> Bool {
+        if count == 0 { return true }
+        guard capacity <= highWaterMark else { return false }
+        if let nextCount { return nextCount <= highWaterMark - count }
+        return count < highWaterMark
+    }
+
+    mutating func append(_ chunk: Data) {
+        guard !chunk.isEmpty else { return }
+        // Ordinary Data slices can point into a much larger producer allocation.
+        // Only borrow an element when it must occupy the buffer by itself.
+        if count == 0, chunk.count > highWaterMark {
+            storage = chunk
+            start = 0
+            count = chunk.count
+            return
+        }
+        let required = count + chunk.count
+        if required > capacity {
+            var larger = Data(count: min(highWaterMark, max(required, capacity * 2)))
+            if count > 0 {
+                larger.withUnsafeMutableBytes { copyPrefix(to: $0.baseAddress!, length: count) }
+            }
+            storage = larger
+            start = 0
+        }
+        let tail = (start + count) % capacity
+        let first = min(chunk.count, capacity - tail)
+        chunk.withUnsafeBytes { source in
+            storage.withUnsafeMutableBytes { target in
+                target.baseAddress!.advanced(by: tail).copyMemory(from: source.baseAddress!, byteCount: first)
+                if first < chunk.count {
+                    target.baseAddress!.copyMemory(from: source.baseAddress!.advanced(by: first), byteCount: chunk.count - first)
+                }
+            }
+        }
+        count = required
+    }
+
+    mutating func read(into buffer: UnsafeMutablePointer<UInt8>, maxLength: Int) -> (count: Int, discarded: Data?) {
+        let length = min(count, maxLength)
+        guard length > 0 else { return (0, nil) }
+        copyPrefix(to: buffer, length: length)
+        count -= length
+        if count == 0 {
+            start = 0
+            if capacity > highWaterMark {
+                let discarded = storage
+                storage = Data()
+                return (length, discarded)
+            }
+        } else {
+            start = (start + length) % capacity
+        }
+        return (length, nil)
+    }
+
+    private func copyPrefix(to destination: UnsafeMutableRawPointer, length: Int) {
+        guard length > 0 else { return }
+        let first = min(length, capacity - start)
+        storage.withUnsafeBytes { raw in
+            destination.copyMemory(from: raw.baseAddress!.advanced(by: start), byteCount: first)
+            if first < length {
+                destination.advanced(by: first).copyMemory(from: raw.baseAddress!, byteCount: length - first)
+            }
+        }
+    }
+}
 
 public class AsyncInputStream<Seq>: InputStream, @unchecked Sendable where Seq: AsyncSequence, Seq.Element: DataProtocol, Seq: SendableMetatype, Seq.Element: SendableMetatype, Seq.AsyncIterator: SendableMetatype {
     private var makeIterator: (@Sendable () -> Seq.AsyncIterator)?
@@ -121,19 +199,12 @@ public class AsyncInputStream<Seq>: InputStream, @unchecked Sendable where Seq: 
     private var producer: Task<Void, Never>?
     private let condition = NSCondition()
 
-    // All guarded by `condition`. `buffer` is only ever grown by append and
-    // reset as a whole, so its indices stay zero-based; consumption is
-    // tracked with `bufferOffset` instead of re-slicing.
-    private var buffer = Data()
-    private var bufferOffset = 0
+    // All guarded by `condition`.
+    private var buffer = SMB2UploadBuffer()
     private var isProducerFinished = false
     private var producerError: (any Error)?
     private var status: Stream.Status = .notOpen
     private var theError: (any Error)?
-
-    /// Prefetch pauses once this many bytes are buffered, so a fast producer
-    /// cannot grow the buffer without bound.
-    private var highWaterMark: Int { asyncInputStreamHighWaterMark }
 
     init(stream: Seq) where Seq: Sendable {
         makeIterator = { stream.makeAsyncIterator() }
@@ -178,19 +249,27 @@ public class AsyncInputStream<Seq>: InputStream, @unchecked Sendable where Seq: 
         condition.lock()
         if let error { theError = error }
         status = .closed
+        let discarded = (buffer, makeIterator)
+        buffer = SMB2UploadBuffer()
         let task = producer
         makeIterator = nil
         producer = nil
         condition.broadcast()
         condition.unlock()
+        // A borrowed element can have a producer-provided deallocator.
+        withExtendedLifetime(discarded) {}
         // Cancellation can synchronously invoke an upstream termination handler.
         spaceAvailable.continuation.finish()
         task?.cancel()
     }
 
     override public func read(_ buffer: UnsafeMutablePointer<UInt8>, maxLength len: Int) -> Int {
+        var discarded: Data?
         condition.lock()
-        defer { condition.unlock() }
+        defer {
+            condition.unlock()
+            withExtendedLifetime(discarded) {}
+        }
         guard len > 0 else { return 0 }
 
         while true {
@@ -205,25 +284,15 @@ public class AsyncInputStream<Seq>: InputStream, @unchecked Sendable where Seq: 
                 return -1
             }
 
-            if bufferOffset < self.buffer.count {
-                let count = min(len, self.buffer.count - bufferOffset)
-                self.buffer.withUnsafeBytes { raw in
-                    _ = memcpy(buffer, raw.baseAddress! + bufferOffset, count)
-                }
-                bufferOffset += count
-                if bufferOffset == self.buffer.count {
-                    self.buffer.removeAll()
-                    bufferOffset = 0
-                    if isProducerFinished {
-                        // Draining after the producer ended decides the
-                        // terminal state: an error must surface through the
-                        // next read, never decay into EOF.
-                        if let error = producerError {
-                            theError = error
-                            status = .error
-                        } else {
-                            status = .atEnd
-                        }
+            let count: Int
+            (count, discarded) = self.buffer.read(into: buffer, maxLength: len)
+            if count > 0 {
+                if self.buffer.count == 0, isProducerFinished {
+                    if let error = producerError {
+                        theError = error
+                        status = .error
+                    } else {
+                        status = .atEnd
                     }
                 }
                 spaceAvailable.continuation.yield(())
@@ -249,7 +318,7 @@ public class AsyncInputStream<Seq>: InputStream, @unchecked Sendable where Seq: 
     override public var hasBytesAvailable: Bool {
         condition.lock()
         defer { condition.unlock() }
-        return bufferOffset < buffer.count || (!isProducerFinished && status == .open)
+        return buffer.count > 0 || (!isProducerFinished && status == .open)
     }
 
     // Synchronous helpers so NSCondition stays out of async contexts.
@@ -257,32 +326,30 @@ public class AsyncInputStream<Seq>: InputStream, @unchecked Sendable where Seq: 
     private func prefetchHasSpace(for count: Int?) -> Bool {
         condition.lock()
         defer { condition.unlock() }
-        let buffered = buffer.count - bufferOffset
-        // An empty buffer always accepts, even an oversized chunk: a single
-        // element larger than the mark would otherwise wait for space that
-        // can never free up (the consumer cannot drain what was never
-        // buffered) and deadlock the stream.
-        if buffered == 0 { return true }
-        // A partially consumed oversized allocation stays resident until drained.
-        guard buffer.count <= highWaterMark else { return false }
-        if let count { return count <= highWaterMark - buffered }
-        return buffered < highWaterMark
+        return buffer.hasSpace(for: count)
+    }
+
+    private func prepareForAppend(_ chunk: Data) -> (chunk: Data, mustWait: Bool) {
+        condition.lock()
+        let mustWait = !buffer.hasSpace(for: chunk.count)
+        let copy = mustWait && chunk.count <= buffer.highWaterMark
+        condition.unlock()
+        // A short prefix may share its producer's entire allocation. Detach it
+        // before a slow reader makes us suspend with that prefix outstanding.
+        if copy { return (chunk.withUnsafeBytes { Data($0) }, true) }
+        return (chunk, mustWait)
     }
 
     /// Appends a chunk, waking a blocked reader. Returns false when the
     /// stream was closed and the chunk is dropped.
     private func prefetchAppend(_ chunk: Data) -> Bool {
         condition.lock()
-        defer { condition.unlock() }
-        guard status != .closed else { return false }
-        // Release the consumed prefix before growing: otherwise a fast
-        // producer and a slow reader keep every byte resident until the
-        // buffer is fully drained, which for a large stream never happens.
-        if bufferOffset > 0 {
-            buffer.removeFirst(bufferOffset)
-            bufferOffset = 0
+        defer {
+            condition.unlock()
+            withExtendedLifetime(chunk) {}
         }
-        if buffer.isEmpty { buffer = chunk } else { buffer.append(chunk) }
+        guard status != .closed else { return false }
+        buffer.append(chunk)
         condition.broadcast()
         return true
     }
@@ -311,12 +378,19 @@ public class AsyncInputStream<Seq>: InputStream, @unchecked Sendable where Seq: 
                     while self?.prefetchHasSpace(for: nil) == false {
                         guard await wake.next() != nil else { return }
                     }
-                    guard !Task.isCancelled, let data = try await iterator.next() else { break }
-                    let chunk = Data(data)
-                    while self?.prefetchHasSpace(for: chunk.count) == false {
-                        guard await wake.next() != nil else { return }
+                    let pending: (chunk: Data, mustWait: Bool)
+                    do {
+                        guard !Task.isCancelled, let element = try await iterator.next() else { break }
+                        guard let stream = self else { return }
+                        // Data.init(sequence:) can copy even a contiguous bytesNoCopy element.
+                        pending = stream.prepareForAppend((element as? Data) ?? Data(element))
                     }
-                    guard self?.prefetchAppend(chunk) == true else { return }
+                    if pending.mustWait {
+                        while self?.prefetchHasSpace(for: pending.chunk.count) == false {
+                            guard await wake.next() != nil else { return }
+                        }
+                    }
+                    guard self?.prefetchAppend(pending.chunk) == true else { return }
                 }
                 self?.producerDidFinish(error: nil)
             } catch {
