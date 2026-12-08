@@ -359,8 +359,9 @@ public class SMB2Manager: NSObject, NSSecureCoding, Codable, NSCopying, CustomRe
                 }
                 self.connectLock.lock()
                 defer { self.connectLock.unlock() }
-                try self.client?.disconnect()
+                let client = self.client
                 self.setClient(nil, encrypted: false)
+                try client?.disconnect()
                 completionHandler?(nil)
             } catch {
                 completionHandler?(error)

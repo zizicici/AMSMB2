@@ -312,8 +312,16 @@ extension SMB2Client {
     }
 
     func disconnect() throws {
-        _=try? async_await { context, cbPtr -> Int32 in
-            smb2_disconnect_share_async(context, SMB2Client.generic_handler, cbPtr)
+        try withThreadSafeContext { _ in
+            defer { destroyContext() }
+            // The high-level helper discards LOGOFF errors and maps every
+            // TREE_DISCONNECT failure to ENOMEM. Observe both raw replies.
+            try async_await_pdu { context, callback in
+                smb2_cmd_tree_disconnect_async(context, SMB2Client.generic_handler, callback)
+            }
+            try async_await_pdu { context, callback in
+                smb2_cmd_logoff_async(context, SMB2Client.generic_handler, callback)
+            }
         }
     }
 
@@ -922,8 +930,8 @@ struct NTStatus: LocalizedError, Hashable, CustomStringConvertible, Sendable {
     }
     
     func throwIfError() throws {
-        if severity == .error {
-            throw POSIXError(errno,description: description)
+        if severity == .error || deliversErrorReply {
+            throw POSIXError(errno.rawValue == 0 ? .ioError : errno, description: description)
         }
     }
 
