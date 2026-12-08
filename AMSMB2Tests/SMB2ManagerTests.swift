@@ -756,6 +756,27 @@ class SMB2ManagerTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(copiedB, Data([0x02, 0x03]))
     }
 
+    func testRecursiveCopyWithAbsoluteAndMixedSeparators() async throws {
+        let smb = SMB2Manager(url: server, credential: credential)!
+        try await smb.connectShare(name: share, encrypted: encrypted)
+        let root = folderName()
+        try await smb.createDirectory(atPath: root)
+        addTeardownBlock { try? await smb.removeItem(atPath: root) }
+        try await smb.createDirectory(atPath: root + "/source")
+        try await smb.createDirectory(atPath: root + "/source/sub")
+        let payload = Data([1, 2, 3])
+        try await smb.write(data: payload, toPath: root + "/source/sub/file", progress: nil)
+
+        for (index, source) in ["/\(root)/source/", "\\\(root)\\source\\"].enumerated() {
+            let destination = "/\(root)/copy\(index)"
+            try await smb.copyItem(atPath: source, toPath: destination, recursive: true, progress: nil)
+            let copy = try await smb.contents(atPath: destination + "/sub/file")
+            XCTAssertEqual(copy, payload)
+        }
+        let contents = try await smb.contentsOfDirectory(atPath: root)
+        XCTAssertEqual(Set(contents.compactMap(\.name)), ["source", "copy0", "copy1"])
+    }
+
     func testDeprecatedCopyContentsOfItemCopiesEveryFile() async throws {
         // The deprecated read/write copy path used to stop silently after
         // the first file of a recursive copy: EOF of one file was reported

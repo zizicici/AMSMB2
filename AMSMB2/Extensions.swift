@@ -308,6 +308,10 @@ extension CharacterSet {
 }
 
 extension String {
+    var smbPathComponents: [String] {
+        components(separatedBy: .pathSeparator).filter { !$0.isEmpty }
+    }
+
     var trimmedPath: String {
         trimmingCharacters(in: .pathSeparator)
     }

@@ -1808,22 +1808,14 @@ extension SMB2Manager {
             let list = try listDirectory(client: client, path: path, recursive: recursive)
                 .sortedByPath(.orderedAscending)
             let overallSize = list.overallSize
+            let sourceDepth = path.smbPathComponents.count
 
             var totalCopied: Int64 = 0
             for item in list {
                 let itemPath = try item.path.unwrap()
-                // Trim the source root: with a trailing slash the anchored
-                // replace produced "dest" + "file" instead of "dest/file".
-                // SMB names are case-insensitive, so the root match must be
-                // too: the enumeration may return a different casing than
-                // the caller spelled the source with.
-                let sourceRoot = path.trimmedPath + "/"
-                let destRoot = toPath.trimmedPath + "/"
-                let destPath = itemPath.range(of: sourceRoot, options: [.anchored, .caseInsensitive])
-                    .map { destRoot + itemPath[$0.upperBound...] }
-                    ?? itemPath.replacingOccurrences(
-                        of: path, with: toPath, options: [.anchored, .caseInsensitive]
-                    )
+                // listDirectory constructs every item path under the supplied root.
+                let relativePath = itemPath.smbPathComponents.dropFirst(sourceDepth).joined(separator: "/")
+                let destPath = toPath.appendingPath(relativePath)
                 if item.isDirectory {
                     try client.mkdir(destPath)
                 } else {
