@@ -112,6 +112,14 @@ read stream).
 
 ## Known limitations (documented, not fixed)
 
+- When `time_t` is 32 bits (including arm64_32 watchOS), remote dates
+  after January 2038 can arrive in Swift with the wrong year. In
+  `lib/libsmb2.c`, `fstat_cb_1`, `getinfo_cb_2` and `decode_dirents`
+  populate `smb2_stat_64` from narrow timevals. Decode seconds and
+  nanoseconds directly from the four raw FILETIME fields in each path.
+  The existing stat ABI can carry the result. Verify a 2040 timestamp,
+  including its fraction, through stat, fstat and directory enumeration
+  on a 32-bit-time_t target; also retain pre-1970 read support.
 - The READ reply's DataOffset is read as 8 bits; a forged high byte is
   ignored (data is still bounded).
 - A raw-API READ with length 0 skips the `data_length <= asked` check;

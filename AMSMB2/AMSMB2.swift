@@ -588,7 +588,7 @@ public class SMB2Manager: NSObject, NSSecureCoding, Codable, NSCopying, CustomRe
         ofItemAtPath path: String,
         completionHandler: SimpleCompletionHandler
     ) {
-        var stat = smb2_stat_64()
+        var times = SMB2FileTimes()
         var flagUpdates: [(set: SMB2FileHandle.Attributes, clear: SMB2FileHandle.Attributes)] = []
         func typeError(_ key: URLResourceKey) -> POSIXError {
             .init(.invalidArgument, description: "Wrong value type for \(key).")
@@ -598,24 +598,16 @@ public class SMB2Manager: NSObject, NSSecureCoding, Codable, NSCopying, CustomRe
                 switch attribute.key {
                 case .creationDateKey:
                     guard let date = attribute.value as? Date else { throw typeError(attribute.key) }
-                    let timestamp = try SMB2Timestamp(date)
-                    stat.smb2_btime = timestamp.seconds
-                    stat.smb2_btime_nsec = timestamp.nanoseconds
+                    times.creation = try SMB2Timestamp(date).fileTime
                 case .contentAccessDateKey:
                     guard let date = attribute.value as? Date else { throw typeError(attribute.key) }
-                    let timestamp = try SMB2Timestamp(date)
-                    stat.smb2_atime = timestamp.seconds
-                    stat.smb2_atime_nsec = timestamp.nanoseconds
+                    times.access = try SMB2Timestamp(date).fileTime
                 case .contentModificationDateKey:
                     guard let date = attribute.value as? Date else { throw typeError(attribute.key) }
-                    let timestamp = try SMB2Timestamp(date)
-                    stat.smb2_mtime = timestamp.seconds
-                    stat.smb2_mtime_nsec = timestamp.nanoseconds
+                    times.write = try SMB2Timestamp(date).fileTime
                 case .attributeModificationDateKey:
                     guard let date = attribute.value as? Date else { throw typeError(attribute.key) }
-                    let timestamp = try SMB2Timestamp(date)
-                    stat.smb2_ctime = timestamp.seconds
-                    stat.smb2_ctime_nsec = timestamp.nanoseconds
+                    times.change = try SMB2Timestamp(date).fileTime
                 case .isUserImmutableKey:
                     guard let value = attribute.value as? Bool else { throw typeError(attribute.key) }
                     flagUpdates.append(value ? (.readonly, []) : ([], .readonly))
@@ -635,7 +627,7 @@ public class SMB2Manager: NSObject, NSSecureCoding, Codable, NSCopying, CustomRe
             return
         }
 
-        with(completionHandler: completionHandler) { [stat, flagUpdates] client in
+        with(completionHandler: completionHandler) { [times, flagUpdates] client in
             // Attribute-only access: no data read or write, so servers allow
             // this on files the caller can neither read nor write — which is
             // what makes clearing a readonly/immutable flag possible at all.
@@ -661,7 +653,7 @@ public class SMB2Manager: NSObject, NSSecureCoding, Codable, NSCopying, CustomRe
                 }
                 if word.isEmpty { word = .normal }
             }
-            try file.set(stat: stat, attributes: word)
+            try file.set(times: times, attributes: word)
             try file.close(requireAcknowledgement: true)
         }
     }

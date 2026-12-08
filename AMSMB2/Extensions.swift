@@ -16,7 +16,6 @@ import SystemPackage
 #endif
 
 #if !canImport(Darwin)
-let USEC_PER_SEC = 1_000_000
 let NSEC_PER_SEC = 1_000_000_000
 #endif
 
@@ -214,20 +213,19 @@ extension RangeExpression where Bound: FixedWidthInteger {
 }
 
 extension Date {
-    init(_ timespec: timespec) {
+    init(smb2Seconds: UInt64, nanoseconds: UInt64) {
+        // The stat ABI stores negative Unix seconds in an unsigned 64-bit field.
+        // Keep the full range even when the platform's Int and time_t are 32-bit.
         self.init(
-            timeIntervalSince1970: TimeInterval(timespec.tv_sec) + TimeInterval(
-                timespec.tv_nsec / 1000
-            ) / TimeInterval(USEC_PER_SEC)
+            timeIntervalSince1970: TimeInterval(Int64(bitPattern: smb2Seconds))
+                + TimeInterval(nanoseconds) / TimeInterval(NSEC_PER_SEC)
         )
     }
 }
 
 struct SMB2Timestamp: Equatable, Sendable {
-    /// The latest whole second libsmb2 can encode as a FILETIME without
-    /// wrapping: its encoder computes `seconds × 10⁷ + 116444736000000000`
-    /// in uint64 arithmetic, so keep one second of slack for the sub-second
-    /// part and reject anything beyond.
+    /// The latest whole second accepted by the FILETIME encoder. Reserve
+    /// one second for fractional ticks to keep the 64-bit sum representable.
     ///
     /// Note this bounds what fits in the wire type, not what a server
     /// accepts: a FILETIME at or above 2⁶³ (seconds ≥ 910_692_730_085, about
@@ -236,8 +234,7 @@ struct SMB2Timestamp: Equatable, Sendable {
     /// stored. Dates between that and this bound are sent and fail remotely.
     static let maxEncodableSeconds: UInt64 = (UInt64.max - 116_444_736_000_000_000) / 10_000_000 - 1
 
-    let seconds: UInt64
-    let nanoseconds: UInt64
+    let fileTime: UInt64
 
     init(_ date: Date) throws {
         let interval = date.timeIntervalSince1970
@@ -260,8 +257,7 @@ struct SMB2Timestamp: Equatable, Sendable {
             throw Self.invalidDateError
         }
 
-        self.seconds = UInt64(signedSeconds)
-        self.nanoseconds = nanoseconds
+        fileTime = 116_444_736_000_000_000 + UInt64(signedSeconds) * 10_000_000 + nanoseconds / 100
     }
 
     private static var invalidDateError: POSIXError {

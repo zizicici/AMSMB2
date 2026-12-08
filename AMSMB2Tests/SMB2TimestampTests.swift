@@ -13,12 +13,10 @@ import SMB2
 final class SMB2TimestampTests: XCTestCase, @unchecked Sendable {
     func testConvertsUnixEpochAndFractionalSeconds() throws {
         let epoch = try SMB2Timestamp(Date(timeIntervalSince1970: 0))
-        XCTAssertEqual(epoch.seconds, 0)
-        XCTAssertEqual(epoch.nanoseconds, 0)
+        XCTAssertEqual(epoch.fileTime, 116_444_736_000_000_000)
 
         let fractional = try SMB2Timestamp(Date(timeIntervalSince1970: 1.25))
-        XCTAssertEqual(fractional.seconds, 1)
-        XCTAssertEqual(fractional.nanoseconds, 250_000_000)
+        XCTAssertEqual(fractional.fileTime, 116_444_736_012_500_000)
     }
 
     func testRejectsNegativeNonFiniteAndOverflowingDates() {
@@ -45,7 +43,7 @@ final class SMB2TimestampTests: XCTestCase, @unchecked Sendable {
         XCTAssertGreaterThan(maxSeconds, 1_800_000_000_000)
 
         let boundary = try SMB2Timestamp(Date(timeIntervalSince1970: Double(maxSeconds)))
-        XCTAssertEqual(boundary.seconds, maxSeconds)
+        XCTAssertEqual(boundary.fileTime, 116_444_736_000_000_000 + maxSeconds * 10_000_000)
 
         XCTAssertThrowsError(try SMB2Timestamp(Date(timeIntervalSince1970: Double(maxSeconds + 1)))) { error in
             XCTAssertEqual((error as? POSIXError)?.code, .EINVAL)
@@ -96,6 +94,22 @@ final class SMB2TimestampTests: XCTestCase, @unchecked Sendable {
 }
 
 extension SMB2TimestampTests {
+    func testResourceDatesAccept64BitUnixSeconds() throws {
+        var st = smb2_stat_64()
+        st.smb2_btime = UInt64(bitPattern: -2_208_988_800) // 1900-01-01
+        st.smb2_mtime = 2_208_988_800 // 2040-01-01
+        st.smb2_mtime_nsec = 125_000_000
+        st.smb2_atime = 978_307_200 // 2001-01-01
+        st.smb2_atime_nsec = 500
+
+        var values: [URLResourceKey: any Sendable] = [:]
+        st.populateResourceValue(&values)
+        XCTAssertEqual(try XCTUnwrap(values[.creationDateKey] as? Date).timeIntervalSince1970, -2_208_988_800)
+        XCTAssertEqual(try XCTUnwrap(values[.contentModificationDateKey] as? Date).timeIntervalSince1970,
+                       2_208_988_800.125)
+        XCTAssertEqual(try XCTUnwrap(values[.contentAccessDateKey] as? Date).timeIntervalSince1970, 978_307_200.000_000_5)
+    }
+
     func testPre1970StatTimestampsDecodeWithoutTrapping() {
         var st = smb2_stat_64()
         // libsmb2 decodes pre-1970 FILETIMEs into negative seconds stored in

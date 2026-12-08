@@ -15,6 +15,14 @@ import System
 import SystemPackage
 #endif
 
+/// FILE_BASIC_INFORMATION uses zero for each timestamp the caller omits.
+struct SMB2FileTimes {
+    var creation: UInt64 = 0
+    var access: UInt64 = 0
+    var write: UInt64 = 0
+    var change: UInt64 = 0
+}
+
 typealias smb2fh = OpaquePointer
 
 @inlinable
@@ -233,28 +241,31 @@ final class SMB2FileHandle: @unchecked Sendable {
         }
     }
     
-    func set(stat: smb2_stat_64, attributes: Attributes) throws {
-        // time_t is 32-bit on arm64_32: clamp instead of trapping for dates
-        // beyond 2038 there (no-op on 64-bit platforms).
-        func timeval(seconds: UInt64, nanoseconds: UInt64) -> smb2_timeval {
-            smb2_timeval(
-                tv_sec: time_t(clamping: Int64(bitPattern: seconds)),
-                tv_usec: .init(nanoseconds / 1000)
-            )
+    func set(times: SMB2FileTimes, attributes: Attributes) throws {
+        var data = Data()
+        data.append(value: times.creation)
+        data.append(value: times.access)
+        data.append(value: times.write)
+        data.append(value: times.change)
+        data.append(value: attributes.rawValue)
+        data.append(value: UInt32(0)) // Reserved
+        try client.async_await_pdu { context, callback in
+            var request = smb2_set_info_request()
+            request.file_id = smb2_get_file_id(try self.handle.unwrap()).pointee
+            request.info_type = InfoType.file.rawValue
+            request.file_info_class = InfoClass.basic.rawValue
+            request.buffer_length = UInt32(data.count)
+            // Pass the exact 64-bit wire values. libsmb2's typed encoder uses
+            // time_t and treats a Unix zero timeval as an omitted field.
+            var previous: CInt = 0
+            smb2_get_passthrough(context, &previous)
+            smb2_set_passthrough(context, 1)
+            defer { smb2_set_passthrough(context, previous) }
+            return data.withUnsafeMutableBytes { bytes in
+                request.input_data = bytes.baseAddress
+                return smb2_cmd_set_info_async(context, &request, SMB2Client.generic_handler, callback)
+            }
         }
-        let bfi = smb2_file_basic_info(
-            creation_time: timeval(seconds: stat.smb2_btime, nanoseconds: stat.smb2_btime_nsec),
-            last_access_time: timeval(seconds: stat.smb2_atime, nanoseconds: stat.smb2_atime_nsec),
-            last_write_time: timeval(seconds: stat.smb2_mtime, nanoseconds: stat.smb2_mtime_nsec),
-            change_time: timeval(seconds: stat.smb2_ctime, nanoseconds: stat.smb2_ctime_nsec),
-            file_attributes: attributes.rawValue,
-            // Raw FILETIME fields are decode-only; the encoder reads the timevals.
-            creation_time_raw: 0,
-            last_access_time_raw: 0,
-            last_write_time_raw: 0,
-            change_time_raw: 0
-        )
-        try setInfo(bfi, infoClass: .basic)
     }
 
     func resize(to newSize: UInt64) throws {
@@ -938,21 +949,10 @@ extension smb2_stat_64 {
             dic[.isHiddenKey] = true
         }
 
-        // NT timestamps decode into uint64 fields; bitPattern keeps the conversion
-        // trap-free for any server-supplied value (defensive; malformed times
-        // simply yield far-off dates).
-        dic[.contentModificationDateKey] = Date(
-            timespec(tv_sec: Int(clamping: Int64(bitPattern: smb2_mtime)), tv_nsec: Int(smb2_mtime_nsec))
-        )
-        dic[.attributeModificationDateKey] = Date(
-            timespec(tv_sec: Int(clamping: Int64(bitPattern: smb2_ctime)), tv_nsec: Int(smb2_ctime_nsec))
-        )
-        dic[.contentAccessDateKey] = Date(
-            timespec(tv_sec: Int(clamping: Int64(bitPattern: smb2_atime)), tv_nsec: Int(smb2_atime_nsec))
-        )
-        dic[.creationDateKey] = Date(
-            timespec(tv_sec: Int(clamping: Int64(bitPattern: smb2_btime)), tv_nsec: Int(smb2_btime_nsec))
-        )
+        dic[.contentModificationDateKey] = Date(smb2Seconds: smb2_mtime, nanoseconds: smb2_mtime_nsec)
+        dic[.attributeModificationDateKey] = Date(smb2Seconds: smb2_ctime, nanoseconds: smb2_ctime_nsec)
+        dic[.contentAccessDateKey] = Date(smb2Seconds: smb2_atime, nanoseconds: smb2_atime_nsec)
+        dic[.creationDateKey] = Date(smb2Seconds: smb2_btime, nanoseconds: smb2_btime_nsec)
     }
 }
 

@@ -156,6 +156,12 @@ class SMB2ManagerTests: XCTestCase, @unchecked Sendable {
         let newAttribs = try await smb.attributesOfItem(atPath: file)
         XCTAssertEqual(initialAttribs.contentModificationDate, newAttribs.contentModificationDate)
         XCTAssertEqual(newAttribs.creationDate, Date(timeIntervalSinceReferenceDate: 0))
+
+        let epoch = Date(timeIntervalSince1970: 0)
+        try await smb.setAttributes(attributes: [.contentModificationDateKey: epoch], ofItemAtPath: file)
+        let updated = try await smb.attributesOfItem(atPath: file)
+        XCTAssertEqual(updated.contentModificationDate, epoch)
+        XCTAssertEqual(updated.creationDate, newAttribs.creationDate)
     }
     
     func testFileRename() async throws {
