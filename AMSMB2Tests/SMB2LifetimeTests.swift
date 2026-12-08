@@ -67,6 +67,17 @@ final class SMB2LifetimeTests: XCTestCase {
         try smb.write(client: client, from: InputStream(data: Data([7])), toPath: "existing", offset: 3, progress: nil)
     }
 
+    func testLostSessionCannotConfirmAFileClose() throws {
+        let (client, peer) = try makeClient()
+        defer { _ = close(peer) }
+        let file = try SMB2FileHandle(fileDescriptor: UUID().uuid, on: client)
+        client.destroyContext()
+        XCTAssertThrowsError(try file.close(requireAcknowledgement: true)) { error in
+            XCTAssertEqual((error as? POSIXError)?.code, .ENOTCONN)
+        }
+        try file.close()
+    }
+
     func testEnablingTimeoutWakesAnAlreadyPendingRequest() throws {
         let (client, peer) = try makeClient()
         client.timeout = 0

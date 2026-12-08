@@ -175,11 +175,15 @@ final class SMB2FileHandle: @unchecked Sendable {
         self.handle = handle
     }
 
-    func close() throws {
+    func close(requireAcknowledgement: Bool = false) throws {
         try client.withLockedContext { context in
             guard let handle = self.handle else { return }
             self.handle = nil
-            guard context != nil else { return } // The destroy sweep already owns the handle.
+            guard context != nil else {
+                // Teardown already freed this handle, but cannot confirm a remote mutation.
+                if requireAcknowledgement { throw POSIXError(.ENOTCONN) }
+                return
+            }
             do {
                 _ = try client.async_await { context, cbPtr in
                     smb2_close_async(context, handle, SMB2Client.generic_handler, cbPtr)

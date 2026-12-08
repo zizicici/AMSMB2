@@ -436,7 +436,7 @@ extension SMB2Client {
             try? file.setInfo(smb2_file_disposition_info(delete_pending: 1), infoClass: .disposition)
             throw error
         }
-        try file.close()
+        try file.close(requireAcknowledgement: true)
     }
 }
 
@@ -470,7 +470,7 @@ extension SMB2Client {
             )
             defer { try? file.close() }
             try file.setInfo(smb2_file_disposition_info(delete_pending: 1), infoClass: .disposition)
-            try file.close()
+            try file.close(requireAcknowledgement: true)
         default:
             preconditionFailure("Not supported file type.")
         }
