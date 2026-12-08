@@ -329,7 +329,9 @@ public class SMB2Manager: NSObject, NSSecureCoding, Codable, NSCopying, CustomRe
                 try client.echo()
             } catch {
                 client = try self.connect(shareName: name, encrypted: encrypted)
+                try client.echo()
             }
+            self.setClient(client, encrypted: encrypted)
         }
     }
 
@@ -1656,11 +1658,8 @@ extension SMB2Manager {
         client.timeout = clientState.timeout
     }
 
-    private func connect(shareName: String, encrypted: Bool, publish: Bool = true) throws -> SMB2Client {
+    private func connect(shareName: String, encrypted: Bool) throws -> SMB2Client {
         let client = try SMB2Client()
-        if publish {
-            self.setClient(client, encrypted: encrypted)
-        }
         initClient(client, encrypted: encrypted)
         // IPv6 literal hosts need their brackets back: url.host strips
         // them, and libsmb2 splits host:port on the first colon.
@@ -1724,7 +1723,7 @@ extension SMB2Manager {
                 // An unpublished connection: the IPC$ client used for share
                 // enumeration must not clobber (and tear down) whatever share
                 // connection this manager is currently holding.
-                let client = try self.connect(shareName: shareName, encrypted: encrypted, publish: false)
+                let client = try self.connect(shareName: shareName, encrypted: encrypted)
                 defer { try? client.disconnect() }
 
                 let result = try handler(client)

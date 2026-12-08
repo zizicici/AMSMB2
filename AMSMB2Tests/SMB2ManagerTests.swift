@@ -64,6 +64,17 @@ class SMB2ManagerTests: XCTestCase, @unchecked Sendable {
 
     lazy var encrypted: Bool = ProcessInfo.processInfo.environment["SMB_ENCRYPTED"] == "1"
 
+    func testFailedShareSwitchPreservesConnectedShare() async throws {
+        let smb = SMB2Manager(url: server, credential: credential)!
+        try await smb.connectShare(name: share, encrypted: encrypted)
+        do {
+            try await smb.connectShare(name: UUID().uuidString)
+            XCTFail("Unexpectedly connected to a nonexistent share")
+        } catch {
+            _ = try await smb.contentsOfDirectory(atPath: "/")
+        }
+    }
+
     func testConnectDisconnect() async throws {
         let smb = SMB2Manager(url: server, credential: credential)!
         try await smb.connectShare(name: share, encrypted: encrypted)
