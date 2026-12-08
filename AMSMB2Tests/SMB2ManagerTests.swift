@@ -424,6 +424,21 @@ class SMB2ManagerTests: XCTestCase, @unchecked Sendable {
         } catch {}
     }
 
+    func testEmptyDownloadReportsDestinationOpenFailure() async throws {
+        let smb = SMB2Manager(url: server, credential: credential)!
+        try await smb.connectShare(name: share)
+        let path = fileName(postfix: UUID().uuidString)
+        try await smb.write(data: Data(), toPath: path, progress: nil)
+        addTeardownBlock { try? await smb.removeFile(atPath: path) }
+        let missing = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        do {
+            try await smb.downloadItem(atPath: path, to: missing.appendingPathComponent("empty"), progress: nil)
+            XCTFail("Expected the local output stream to fail to open")
+        } catch {
+            XCTAssertFalse(FileManager.default.fileExists(atPath: missing.path))
+        }
+    }
+
     func testRemovalPreservesReplacementAndPreflightsChildren() async throws {
         let smb = SMB2Manager(url: server, credential: credential)!
         let peer = SMB2Manager(url: server, credential: credential)!

@@ -10,9 +10,9 @@
 import Foundation
 
 extension Stream {
-    func withOpenStream(_ handler: () throws -> Void) rethrows {
+    func withOpenStream(_ handler: () throws -> Void) throws {
         let shouldCloseStream = streamStatus == .notOpen
-        if streamStatus == .notOpen {
+        if shouldCloseStream {
             open()
         }
         defer {
@@ -20,6 +20,7 @@ extension Stream {
                 close()
             }
         }
+        if streamStatus == .error { throw streamError ?? POSIXError(.EIO) }
         try handler()
     }
     
