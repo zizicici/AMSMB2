@@ -155,7 +155,19 @@ final class SMB2FileHandle: @unchecked Sendable {
         self.client = client
         var fileDescriptor = fileDescriptor
         self.handle = try client.withThreadSafeContext { context in
-            try smb2_fh_from_file_id(context, &fileDescriptor).unwrap()
+            if let handle = smb2_fh_from_file_id(context, &fileDescriptor) { return handle }
+            // CREATE succeeded, but the native tracking list has no entry to sweep.
+            do {
+                let status = try client.async_await_pdu { context, callback in
+                    var request = smb2_close_request()
+                    request.file_id = fileDescriptor
+                    return smb2_cmd_close_async(context, &request, SMB2Client.generic_handler, callback)
+                }
+                if status != SMB2_STATUS_SUCCESS { client.destroyContext() }
+            } catch {
+                client.destroyContext()
+            }
+            throw POSIXError(.ENOMEM)
         }
     }
 
