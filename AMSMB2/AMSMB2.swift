@@ -2000,24 +2000,16 @@ final class SMB2StreamReadCursor: @unchecked Sendable {
             finish()
             return nil
         }
-        guard let client else {
-            finished = true
-            throw POSIXError(.socketNotConnected, description: nil)
-        }
-        let handle: SMB2FileHandle
-        if let file {
-            handle = file
-        } else {
-            handle = try SMB2FileHandle(forReadingAtPath: path, includingAttributes: false, on: client)
-            do {
-                try handle.seek(offset: offset, from: .start)
-            } catch {
-                try? handle.close()
-                throw error
-            }
-            file = handle
-        }
         do {
+            guard let client else { throw POSIXError(.socketNotConnected, description: nil) }
+            let handle: SMB2FileHandle
+            if let file {
+                handle = file
+            } else {
+                handle = try SMB2FileHandle(forReadingAtPath: path, includingAttributes: false, on: client)
+                file = handle
+                try handle.seek(offset: offset, from: .start)
+            }
             // Read optimal read size, or less if less is remaining.
             let remainingLength = upperBound - offset
             let optimizedReadSize = handle.optimizedReadSize

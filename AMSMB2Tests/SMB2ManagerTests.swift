@@ -328,7 +328,7 @@ class SMB2ManagerTests: XCTestCase, @unchecked Sendable {
     /// Guards the pull-driven read stream: a slow consumer still receives the
     /// complete file across multiple chunks.
     func testStreamReadCompleteForSlowConsumer() async throws {
-        let file = fileName()
+        let file = fileName(postfix: UUID().uuidString)
         let smb = SMB2Manager(url: server, credential: credential)!
         // Larger than one negotiated chunk so several pulls are exercised.
         let data = randomData(size: 9 * 1_048_576 + 1234)
@@ -338,7 +338,17 @@ class SMB2ManagerTests: XCTestCase, @unchecked Sendable {
         }
 
         try await smb.connectShare(name: share, encrypted: encrypted)
+        let missing: AsyncThrowingStream<Data, any Error> = smb.contents(atPath: file)
+        var missingIterator = missing.makeAsyncIterator()
+        do {
+            _ = try await missingIterator.next()
+            XCTFail("The first pull should report the missing file")
+        } catch let error as POSIXError {
+            XCTAssertEqual(error.code, .ENOENT)
+        }
         try await smb.write(data: data, toPath: file, progress: nil)
+        let afterError = try await missingIterator.next()
+        XCTAssertNil(afterError)
 
         var collected = Data()
         var chunks = 0
