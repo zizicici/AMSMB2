@@ -194,9 +194,6 @@ final class SMB2RemovalPlan {
                 pending.append(.leave)
                 let children = try SMB2Directory.read(directory, on: client, maxEntries: SMB2Manager.recursiveListingMaxEntries - count)
                 for child in children.reversed() where child.name != "." && child.name != ".." {
-                    guard !child.name.isEmpty, child.name.rangeOfCharacter(from: .pathSeparator) == nil else {
-                        throw POSIXError(.EINVAL)
-                    }
                     count += 1
                     pending.append(.visit(try Item(child.name, parent: path, stat: child.st, on: client)))
                 }

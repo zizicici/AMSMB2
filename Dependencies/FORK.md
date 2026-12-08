@@ -127,10 +127,12 @@ read stream).
 - `seek(.end)` uses the size snapshotted at open (no in-repo caller).
 - No client-side SessionId/TreeId consistency check beyond what the
   signature and transform header already cover.
-- Hostile-server names: a FileName containing U+0000 is truncated by
-  `String(cString:)`; `\` in server names is not escaped when joined
-  into paths; the same truncation applies to URL user fields and to
-  deserialized manager credentials (Codable accepts `\u0000` escapes).
+- Directory enumeration exposes each decoded name as a NUL-terminated
+  UTF-8 string without a length. Swift rejects empty names and path
+  separators before joining components. A U+0000 in the original UTF-16
+  name can still hide a suffix from Swift. In the C directory decoder,
+  reject embedded U+0000 in the length-delimited name before conversion
+  so enumeration fails before callers use an ambiguous entry.
 - `nterror_to_errno()`: `STATUS_OBJECT_NAME_INVALID` → EIO and
   `STATUS_LOGON_FAILURE` → ECONNREFUSED (both mislead; upstream
   mappings).
