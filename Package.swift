@@ -39,6 +39,8 @@ let package = Package(
             exclude: [
                 "libsmb2/lib/CMakeLists.txt",
                 "libsmb2/lib/sources.cmake",
+                // Compiled by the directory-page bridge so it can reuse the native dirent decoder.
+                "libsmb2/lib/libsmb2.c",
                 "libsmb2/lib/libsmb2.syms",
                 "libsmb2/lib/Makefile.am",
                 "libsmb2/lib/Makefile.AMIGA",
@@ -56,6 +58,7 @@ let package = Package(
             ],
             sources: [
                 "libsmb2/lib",
+                "directory-page.c",
             ],
             publicHeadersPath: "smb2-module",
             cSettings: [

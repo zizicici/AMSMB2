@@ -427,6 +427,47 @@ final class SMB2FileHandle: @unchecked Sendable {
     }
     
     
+    /// Appends one wire page in server order and releases its C entries before the next request.
+    func readDirectoryPage(into entries: inout [SMB2DirectoryEntry], limit: Int) throws -> Bool {
+        let remaining = limit - entries.count
+        // Even with a tiny remaining budget, leave space for a maximum-length name.
+        let byteLimit = UInt32(max(4096, min(remaining, 131_072) * 80))
+        let (status, page) = try client.async_await_pdu(dataHandler: { client, pointer -> [SMB2DirectoryEntry] in
+            guard let pointer else { return [] }
+            guard remaining > 0 else { throw POSIXError(.EFBIG) }
+            return try client.withThreadSafeContext { context in
+                var dir: UnsafeMutablePointer<smb2dir>?
+                let reply = pointer.assumingMemoryBound(to: smb2_query_directory_reply.self)
+                guard reply.pointee.output_buffer_length <= byteLimit else { throw POSIXError(.EIO) }
+                let result = amsmb2_decode_directory_page(context, reply, &dir)
+                try POSIXError.throwIfError(result, description: client.errorString)
+                defer { smb2_closedir(context, dir) }
+                var page = [SMB2DirectoryEntry]()
+                while let entry = smb2_readdir(context, dir)?.pointee {
+                    guard page.count < remaining else { throw POSIXError(.EFBIG) }
+                    page.append(.init(name: String(cString: try entry.name.unwrap()), st: entry.st))
+                }
+                return page
+            }
+        }) { context, callback in
+            var request = smb2_query_directory_request()
+            request.file_information_class = UInt8(SMB2_FILE_ID_FULL_DIRECTORY_INFORMATION)
+            request.file_id = smb2_get_file_id(try self.handle.unwrap()).pointee
+            request.output_buffer_length = min(byteLimit, amsmb2_directory_page_size(context))
+            return "*".withCString { name in
+                request.name = name
+                return smb2_cmd_query_directory_async(context, &request, { smb, status, data, callback in
+                    SMB2Client.generic_handler(smb, status, status == 0 ? data : nil, callback)
+                }, callback)
+            }
+        }
+        if status == SMB2_STATUS_NO_MORE_FILES { return false }
+        guard status == SMB2_STATUS_SUCCESS, !page.isEmpty else { throw POSIXError(.EIO) }
+        // The native decoder prepends each entry.
+        entries.append(contentsOf: page.reversed())
+        return true
+    }
+
     func changeNotify(for type: SMB2FileChangeType) throws -> [SMB2FileChangeInfo] {
         let (_, result) = try client.async_await(dataHandler: [SMB2FileChangeInfo].init) { context, dataPtr in
             smb2_notify_change_filehandle_async(

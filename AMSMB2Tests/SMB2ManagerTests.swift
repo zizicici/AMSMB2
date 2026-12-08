@@ -299,6 +299,24 @@ class SMB2ManagerTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(data.prefix(truncData.count), truncData)
     }
     
+    func testDirectoryBudgetStopsBetweenPagesAndLeavesSessionUsable() async throws {
+        let smb = SMB2Manager(url: server, credential: credential)!
+        try await smb.connectShare(name: share, encrypted: encrypted)
+        let client = try XCTUnwrap(smb.client)
+        let root = folderName()
+        try client.mkdir(root)
+        addTeardownBlock { try? await smb.removeItem(atPath: root) }
+        let prefix = String(repeating: "a", count: 120)
+        let names = (0..<64).map { prefix + String($0) }
+        for name in names { try client.mkdir(root + "/" + name) }
+
+        XCTAssertThrowsError(try SMB2Directory(root, on: client, maxEntries: 60)) { error in
+            XCTAssertEqual((error as? POSIXError)?.code, .EFBIG)
+        }
+        let directory = try SMB2Directory(root, on: client, maxEntries: 66)
+        XCTAssertEqual(Set(directory.map(\.name)).subtracting([".", ".."]), Set(names))
+    }
+
     func testListing() async throws {
         let smb = SMB2Manager(url: server, credential: credential)!
         // The assertions below need at least one entry; a fresh share can be

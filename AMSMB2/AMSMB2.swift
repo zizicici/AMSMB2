@@ -41,7 +41,7 @@ public class SMB2Manager: NSObject, NSSecureCoding, Codable, NSCopying, CustomRe
     private var _client: SMB2Client?
     private var _clientEncrypted = false
 
-    fileprivate var client: SMB2Client? {
+    var client: SMB2Client? {
         get { clientState.client }
     }
 
