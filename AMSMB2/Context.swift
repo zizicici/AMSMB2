@@ -337,12 +337,24 @@ extension SMB2Client {
 // MARK: File information
 
 extension SMB2Client {
+    // The pinned C stat family reports EOF as errno zero but preserves the
+    // failed mandatory query's NT status immediately before calling us.
+    func awaitMetadata(_ submit: (UnsafeMutablePointer<smb2_context>, smb2_command_cb, UnsafeMutableRawPointer?) throws -> Int32) throws {
+        _ = try async_await { context, pointer in
+            context.pointee.nterror = 0
+            return try submit(context, { smb, status, data, callback in
+                let eof = status == 0 && UInt32(bitPattern: smb2_get_nterror(smb)) == SMB2_STATUS_END_OF_FILE
+                SMB2Client.generic_handler(smb, eof ? -Int32(POSIXErrorCode.EIO.rawValue) : status, data, callback)
+            }, pointer)
+        }
+    }
+
     func stat(_ path: String) throws -> smb2_stat_64 {
         var st = smb2_stat_64()
         // libsmb2 writes the result while servicing the reply, after submission returns.
-        _ = try withUnsafeMutablePointer(to: &st) { output in
-            try async_await { context, cbPtr -> Int32 in
-                smb2_stat_async(context, path.trimmedPath, output, SMB2Client.generic_handler, cbPtr)
+        try withUnsafeMutablePointer(to: &st) { output in
+            try awaitMetadata { context, callback, cbPtr in
+                smb2_stat_async(context, path.trimmedPath, output, callback, cbPtr)
             }
         }
         return st
@@ -367,9 +379,9 @@ extension SMB2Client {
 
     func statvfs(_ path: String) throws -> smb2_statvfs {
         var st = smb2_statvfs()
-        _ = try withUnsafeMutablePointer(to: &st) { output in
-            try async_await { context, cbPtr -> Int32 in
-                smb2_statvfs_async(context, path.trimmedPath, output, SMB2Client.generic_handler, cbPtr)
+        try withUnsafeMutablePointer(to: &st) { output in
+            try awaitMetadata { context, callback, cbPtr in
+                smb2_statvfs_async(context, path.trimmedPath, output, callback, cbPtr)
             }
         }
         return st

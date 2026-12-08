@@ -121,6 +121,17 @@ final class SMB2FileStatTests: XCTestCase {
         }
     }
 
+    func testFstatRejectsEOFInRequiredQuery() throws {
+        try withStatPeer(replies: [
+            tagReply(),
+            StatReply(infoClass: UInt8(SMB2_FILE_ALL_INFORMATION), status: UInt32(SMB2_STATUS_END_OF_FILE)),
+        ]) { file in
+            XCTAssertThrowsError(try file.fstat()) { error in
+                XCTAssertEqual((error as? POSIXError)?.code, .EIO)
+            }
+        }
+    }
+
     func testFstatRejectsEmptyFileInfoReply() throws {
         try withStatPeer(replies: [
             tagReply(),

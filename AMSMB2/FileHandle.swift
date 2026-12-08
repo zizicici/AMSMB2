@@ -206,9 +206,9 @@ final class SMB2FileHandle: @unchecked Sendable {
         // reply order completes exactly once, and a late attribute-tag reply
         // is applied at completion, so the file type is always final.
         var st = smb2_stat_64()
-        _ = try withUnsafeMutablePointer(to: &st) { output in
-            try client.async_await { context, cbPtr -> Int32 in
-                smb2_fstat_async(context, try handle.unwrap(), output, SMB2Client.generic_handler, cbPtr)
+        try withUnsafeMutablePointer(to: &st) { output in
+            try client.awaitMetadata { context, callback, cbPtr in
+                smb2_fstat_async(context, try handle.unwrap(), output, callback, cbPtr)
             }
         }
         return st
