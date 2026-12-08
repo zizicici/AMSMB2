@@ -67,10 +67,50 @@ public class SMB2Manager: NSObject, NSSecureCoding, Codable, NSCopying, CustomRe
     /// SMB2 Share URL.
     public let url: URL
 
-    fileprivate let _domain: String
-    fileprivate var _workstation: String
-    fileprivate let _user: String
-    fileprivate let _password: String
+    private struct Credentials {
+        let domain: String
+        let workstation: String
+        let user: String
+        let password: String?
+
+        init?(domain: String, workstation: String = "", user: String?, password: String?, parseUser: Bool) {
+            var domain = domain
+            var workstation = workstation
+            var user = user ?? "guest"
+            if parseUser {
+                let fields = user.components(separatedBy: ";")
+                if domain.isEmpty, fields.count == 2 {
+                    domain = fields[0]
+                    user = fields[1]
+                }
+                let names = user.components(separatedBy: "\\")
+                guard names.count <= 2 else { return nil }
+                if names.count == 2 {
+                    workstation = names[0]
+                    user = names[1]
+                }
+            }
+            guard ![domain, workstation, user, password ?? ""].contains(where: { $0.utf8.contains(0) }) else {
+                return nil
+            }
+            self.domain = domain
+            self.workstation = workstation
+            self.user = user
+            self.password = password
+        }
+
+        static func archived(url: URL, domain: String?, workstation: String?, user: String?,
+                             password: String?, explicitEmpty: Bool) -> Self? {
+            let parts = URLComponents(url: url, resolvingAgainstBaseURL: true)
+            // Older archives used an empty string for anonymous sessions. New archives
+            // mark a deliberately empty password so NTLM can authenticate that account.
+            let secret = password == "" && !explicitEmpty ? nil : password
+            return Self(domain: domain ?? "", workstation: workstation ?? "", user: user ?? parts?.user,
+                        password: password == nil && user == nil ? parts?.password : secret, parseUser: user == nil)
+        }
+    }
+
+    private let credentials: Credentials
     let q: DispatchQueue
     private let configuredTimeout: SMB2Client.Timeout
 
@@ -107,9 +147,9 @@ public class SMB2Manager: NSObject, NSSecureCoding, Codable, NSCopying, CustomRe
         c.append((label: "url", value: displayURL?.url?.absoluteString ?? url.host ?? ""))
         c.append((label: "isConnected", value: (state.client?.isActive ?? false)))
         c.append((label: "timeout", value: state.timeout))
-        if !_domain.isEmpty { c.append((label: "domain", value: _domain)) }
-        if !_workstation.isEmpty { c.append((label: "workstation", value: _workstation)) }
-        c.append((label: "user", value: _user))
+        if !credentials.domain.isEmpty { c.append((label: "domain", value: credentials.domain)) }
+        if !credentials.workstation.isEmpty { c.append((label: "workstation", value: credentials.workstation)) }
+        c.append((label: "user", value: credentials.user))
         if let connectedShare = state.client?.share { c.append((label: "share", value: connectedShare)) }
 
         let m = Mirror(self, children: c, displayStyle: .class)
@@ -126,99 +166,56 @@ public class SMB2Manager: NSObject, NSSecureCoding, Codable, NSCopying, CustomRe
      - Parameters:
        - url: SMB server's URL.
        - domain: User's domain, if applicable
-       - credential: Username and password.
+       - credential: Username and password. When omitted, the manager uses the URL's user information.
+         An explicit empty password authenticates the named user with an empty password.
      */
-    public init?(url: URL, domain: String = "", credential: URLCredential?) {
-        guard Self.validServerURL(url) else {
-            return nil
-        }
-        let hostLabel = url.host.map { "_" + $0 } ?? ""
-        self.q = DispatchQueue(
-            label: "smb2_queue\(hostLabel)", qos: .default, attributes: .concurrent
-        )
+    public convenience init?(url: URL, domain: String = "", credential: URLCredential?) {
+        let parts = URLComponents(url: url, resolvingAgainstBaseURL: true)
+        guard Self.validServerURL(url),
+              let credentials = Credentials(domain: domain, user: credential == nil ? parts?.user : credential?.user,
+                                            password: credential == nil ? parts?.password : credential?.password,
+                                            parseUser: true) else { return nil }
+        self.init(url: url, credentials: credentials, timeout: 60)
+    }
+
+    private init(url: URL, credentials: Credentials, timeout: TimeInterval) {
         self.url = url
-
-        var domain = domain
-        var workstation = ""
-        var user = "guest"
-
-        if var undigestedUser = credential?.user ?? url.user {
-            // Extract domain
-            if domain.isEmpty, undigestedUser.components(separatedBy: ";").count == 2 {
-                let comps = undigestedUser.components(separatedBy: ";")
-                domain = comps[0]
-                undigestedUser = comps[1]
-            }
-
-            let userComps = undigestedUser.components(separatedBy: "\\")
-            switch userComps.count {
-            case 1:
-                user = userComps[0]
-            case 2:
-                workstation = userComps[0]
-                user = userComps[1]
-            default:
-                break
-            }
-        }
-
-        self._domain = domain
-        self._workstation = workstation
-        self._user = user
-        self._password = credential?.password ?? ""
-        self.configuredTimeout = .init(60)
+        self.credentials = credentials
+        configuredTimeout = .init(timeout)
+        q = DispatchQueue(label: "smb2_queue_" + (url.host ?? ""), qos: .default, attributes: .concurrent)
         super.init()
     }
 
-    public required init?(coder aDecoder: NSCoder) {
-        guard let url = aDecoder.decodeObject(of: NSURL.self, forKey: CodingKeys.url.stringValue) as URL? else {
-            aDecoder.failWithError(
-                CocoaError(
-                    .coderValueNotFound,
-                    userInfo: [NSLocalizedDescriptionKey: "URL is not set."]
-                )
-            )
+    public required convenience init?(coder aDecoder: NSCoder) {
+        guard let url = aDecoder.decodeObject(of: NSURL.self, forKey: CodingKeys.url.rawValue) as URL? else {
+            aDecoder.failWithError(CocoaError(.coderValueNotFound))
             return nil
         }
-        guard Self.validServerURL(url) else {
-            aDecoder.failWithError(
-                CocoaError(
-                    .coderReadCorrupt,
-                    userInfo: [NSLocalizedDescriptionKey: "URL is not valid."]
-                )
-            )
+        func string(_ key: CodingKeys) -> String? {
+            guard aDecoder.containsValue(forKey: key.rawValue) else { return nil }
+            return aDecoder.decodeObject(of: NSString.self, forKey: key.rawValue) as String?
+        }
+        let explicitEmpty = aDecoder.containsValue(forKey: CodingKeys.explicitEmptyPassword.rawValue)
+            && aDecoder.decodeBool(forKey: CodingKeys.explicitEmptyPassword.rawValue)
+        guard Self.validServerURL(url),
+              let credentials = Credentials.archived(url: url, domain: string(.domain), workstation: string(.workstation),
+                                                     user: string(.user), password: string(.password),
+                                                     explicitEmpty: explicitEmpty) else {
+            aDecoder.failWithError(CocoaError(.coderReadCorrupt))
             return nil
         }
-
-        let hostLabel = url.host.map { "_" + $0 } ?? ""
-        self.q = DispatchQueue(
-            label: "smb2_queue\(hostLabel)", qos: .default, attributes: .concurrent
-        )
-        self.url = url
-        self._domain = aDecoder.decodeObject(of: NSString.self, forKey: CodingKeys.domain.stringValue) as String? ?? ""
-        self._workstation =
-            aDecoder.decodeObject(of: NSString.self, forKey: CodingKeys.workstation.stringValue) as String? ?? ""
-        self._user = aDecoder.decodeObject(of: NSString.self, forKey: CodingKeys.user.stringValue) as String? ?? "guest"
-        self._password =
-            aDecoder.decodeObject(of: NSString.self, forKey: CodingKeys.password.stringValue) as String? ?? ""
-        // decodeDouble returns 0 for a missing key; 0 means "timeouts
-        // disabled" here, so a stripped archive would hang every operation.
-        if aDecoder.containsValue(forKey: CodingKeys.timeout.stringValue) {
-            self.configuredTimeout = .init(
-                aDecoder.decodeDouble(forKey: CodingKeys.timeout.stringValue)
-            )
-        } else {
-            self.configuredTimeout = .init(60)
-        }
-        super.init()
+        let timeout = aDecoder.containsValue(forKey: CodingKeys.timeout.rawValue)
+            ? aDecoder.decodeDouble(forKey: CodingKeys.timeout.rawValue) : 60
+        self.init(url: url, credentials: credentials, timeout: timeout)
     }
 
     open func encode(with aCoder: NSCoder) {
         aCoder.encode(url, forKey: CodingKeys.url.stringValue)
-        aCoder.encode(_domain, forKey: CodingKeys.domain.stringValue)
-        aCoder.encode(_workstation, forKey: CodingKeys.workstation.stringValue)
-        aCoder.encode(_user, forKey: CodingKeys.user.stringValue)
-        aCoder.encode(_password, forKey: CodingKeys.password.stringValue)
+        aCoder.encode(credentials.domain, forKey: CodingKeys.domain.stringValue)
+        aCoder.encode(credentials.workstation, forKey: CodingKeys.workstation.stringValue)
+        aCoder.encode(credentials.user, forKey: CodingKeys.user.stringValue)
+        aCoder.encode(credentials.password ?? "", forKey: CodingKeys.password.stringValue)
+        if credentials.password == "" { aCoder.encode(true, forKey: CodingKeys.explicitEmptyPassword.rawValue) }
         aCoder.encode(timeout, forKey: CodingKeys.timeout.stringValue)
     }
 
@@ -228,51 +225,41 @@ public class SMB2Manager: NSObject, NSSecureCoding, Codable, NSCopying, CustomRe
 
     enum CodingKeys: String, CodingKey {
         case url, domain, workstation
-        case user, password, timeout
+        case user, password, timeout, explicitEmptyPassword
     }
 
-    public required init(from decoder: any Decoder) throws {
+    public required convenience init(from decoder: any Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         let url = try container.decode(URL.self, forKey: .url)
         guard Self.validServerURL(url) else {
-            throw DecodingError.dataCorruptedError(
-                forKey: CodingKeys.url, in: container, debugDescription: "URL is not smb."
-            )
+            throw DecodingError.dataCorruptedError(forKey: .url, in: container, debugDescription: "Invalid SMB URL.")
         }
-
-        let hostLabel = url.host.map { "_" + $0 } ?? ""
-        self.q = DispatchQueue(
-            label: "smb2_queue\(hostLabel)", qos: .default, attributes: .concurrent
-        )
-        self.url = url
-        self._domain = try container.decodeIfPresent(String.self, forKey: .domain) ?? ""
-        self._workstation = try container.decodeIfPresent(String.self, forKey: .workstation) ?? ""
-        self._user = try container.decodeIfPresent(String.self, forKey: .user) ?? ""
-        self._password = try container.decodeIfPresent(String.self, forKey: .password) ?? ""
-        self.configuredTimeout = .init(
-            try container.decodeIfPresent(TimeInterval.self, forKey: .timeout) ?? 60
-        )
-        super.init()
+        guard let credentials = try Credentials.archived(
+            url: url, domain: container.decodeIfPresent(String.self, forKey: .domain),
+            workstation: container.decodeIfPresent(String.self, forKey: .workstation),
+            user: container.decodeIfPresent(String.self, forKey: .user),
+            password: container.decodeIfPresent(String.self, forKey: .password),
+            explicitEmpty: container.decodeIfPresent(Bool.self, forKey: .explicitEmptyPassword) ?? false
+        ) else {
+            throw DecodingError.dataCorruptedError(forKey: .user, in: container, debugDescription: "Invalid SMB credentials.")
+        }
+        self.init(url: url, credentials: credentials,
+                  timeout: try container.decodeIfPresent(TimeInterval.self, forKey: .timeout) ?? 60)
     }
 
     open func encode(to encoder: any Encoder) throws {
         var container = encoder.container(keyedBy: CodingKeys.self)
         try container.encode(url, forKey: .url)
-        try container.encode(_domain, forKey: .domain)
-        try container.encode(_workstation, forKey: .workstation)
-        try container.encode(_user, forKey: .user)
-        try container.encode(_password, forKey: .password)
+        try container.encode(credentials.domain, forKey: .domain)
+        try container.encode(credentials.workstation, forKey: .workstation)
+        try container.encode(credentials.user, forKey: .user)
+        try container.encode(credentials.password ?? "", forKey: .password)
+        if credentials.password == "" { try container.encode(true, forKey: .explicitEmptyPassword) }
         try container.encode(timeout, forKey: .timeout)
     }
 
     open func copy(with _: NSZone? = nil) -> Any {
-        let new = SMB2Manager(
-            url: url, domain: _domain,
-            credential: URLCredential(user: _user, password: _password, persistence: .forSession)
-        )!
-        new._workstation = _workstation
-        new.timeout = timeout
-        return new
+        SMB2Manager(url: url, credentials: credentials, timeout: timeout)
     }
 
     private static func validServerURL(_ url: URL) -> Bool {
@@ -1644,10 +1631,10 @@ extension SMB2Manager {
         //   makes the NTLM challenge handler adopt the server's target name
         //   and re-read NTLM_USER_FILE mid-handshake (ntlmssp.c), which can
         //   clear the password during authentication.
-        client.domain = _domain
-        client.workstation = _workstation
-        client.user = _user
-        client.password = _password
+        client.domain = credentials.domain
+        client.workstation = credentials.workstation
+        client.user = credentials.user
+        client.password = credentials.password
     }
 
     private func connect(shareName: String, encrypted: Bool) throws -> SMB2Client {

@@ -165,11 +165,8 @@ read stream).
   threads while waiting for that lock. A share switch publishes the new
   client after a successful connect and echo.
 - `monitorItem` on a symlink fails (its `.link` arm is dead, no
-  open-as-reparse fallback); Codable defaults a missing `user` to ""
-  where NSSecureCoding defaults to "guest"; `uploadItem` surfaces a
-  CocoaError (not the documented POSIX one) for unreachable sources
-  and silently ignores passwords embedded in URLs; a multi-backslash
-  username like `a\b\c` silently degrades to guest;
+  open-as-reparse fallback); `uploadItem` surfaces a CocoaError for
+  unreachable sources;
   `AsyncThrowingStream(url:)` reads the whole local file synchronously
   in `init` (test-harness convenience; the read-side network stream
   is pull-driven since this round).

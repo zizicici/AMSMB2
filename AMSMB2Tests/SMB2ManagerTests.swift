@@ -64,6 +64,17 @@ class SMB2ManagerTests: XCTestCase, @unchecked Sendable {
 
     lazy var encrypted: Bool = ProcessInfo.processInfo.environment["SMB_ENCRYPTED"] == "1"
 
+    func testConnectUsingURLCredentials() async throws {
+        guard let credential else { throw XCTSkip("Requires a configured server account") }
+        var parts = try XCTUnwrap(URLComponents(url: server, resolvingAgainstBaseURL: false))
+        parts.user = credential.user
+        parts.password = credential.password
+        let smb = try XCTUnwrap(SMB2Manager(url: XCTUnwrap(parts.url), credential: nil))
+        try await smb.connectShare(name: share, encrypted: encrypted)
+        try await smb.echo()
+        try await smb.disconnectShare()
+    }
+
     func testQueuedRequestStaysBoundToItsOriginalConnection() async throws {
         let smb = try XCTUnwrap(SMB2Manager(url: server, credential: credential))
         try await smb.connectShare(name: share, encrypted: encrypted)
@@ -1299,6 +1310,51 @@ extension SMB2ManagerTests {
 /// NSCoding / Codable / NSCopy coverage that does not need a live SMB server,
 /// kept out of SMB2ManagerTests so its server-skip guard does not hide it.
 final class SMB2ManagerCodingTests: XCTestCase {
+    func testURLCredentialsExplicitEmptyAndLegacyAnonymousRoundTrip() throws {
+        let url = try XCTUnwrap(URL(string: "smb://u%40name:p%2Fword@server"))
+        func fields(_ manager: SMB2Manager) throws -> [String: Any] {
+            try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(manager)) as? [String: Any])
+        }
+        let inferred = try XCTUnwrap(SMB2Manager(url: url, credential: nil))
+        let fromURL = try fields(inferred)
+        XCTAssertEqual(fromURL["user"] as? String, "u@name")
+        XCTAssertEqual(fromURL["password"] as? String, "p/word")
+        let empty = URLCredential(user: "other", password: "", persistence: .forSession)
+        let explicit = try fields(XCTUnwrap(SMB2Manager(url: url, credential: empty)))
+        XCTAssertEqual(explicit["user"] as? String, "other")
+        XCTAssertEqual(explicit["password"] as? String, "")
+        XCTAssertEqual(explicit["explicitEmptyPassword"] as? Bool, true)
+        try fidelityRoundTrip { SMB2Manager(url: url, credential: empty) }
+        let old = try JSONSerialization.data(withJSONObject: ["url": url.absoluteString, "user": "old", "password": ""])
+        let decoded = try JSONDecoder().decode(SMB2Manager.self, from: old)
+        XCTAssertNil(try fields(decoded)["explicitEmptyPassword"])
+        let archive = NSKeyedArchiver(requiringSecureCoding: true)
+        archive.encode(url, forKey: "url")
+        archive.encode("old", forKey: "user")
+        archive.encode("", forKey: "password")
+        archive.finishEncoding()
+        let unarchiver = try NSKeyedUnarchiver(forReadingFrom: archive.encodedData)
+        let oldSecure = try XCTUnwrap(SMB2Manager(coder: unarchiver))
+        XCTAssertNil(try fields(oldSecure)["explicitEmptyPassword"])
+        let client = try SMB2Client()
+        client.password = ""
+        XCTAssertEqual(client.password, "")
+        client.password = nil
+        XCTAssertNil(client.password)
+    }
+
+    func testInvalidCredentialStringsAreRejected() throws {
+        let url = try XCTUnwrap(URL(string: "smb://server"))
+        for credential in [URLCredential(user: "a\\b\\c", password: "", persistence: .forSession),
+                           URLCredential(user: "user", password: "before\0after", persistence: .forSession)] {
+            XCTAssertNil(SMB2Manager(url: url, credential: credential))
+        }
+        let invalid = try XCTUnwrap(URL(string: "smb://before%00after@server"))
+        XCTAssertNil(SMB2Manager(url: invalid, credential: nil))
+        let json = try JSONSerialization.data(withJSONObject: ["url": url.absoluteString, "user": "before\0after"])
+        XCTAssertThrowsError(try JSONDecoder().decode(SMB2Manager.self, from: json))
+    }
+
     func testServerPortIsValidatedAtConstructionAndDecoding() throws {
         for port in ["1", "445", "65535", "0", "65981", "99999999999999999999"] {
             let url = try XCTUnwrap(URL(string: "smb://server:\(port)/share"))

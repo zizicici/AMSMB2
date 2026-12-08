@@ -178,13 +178,13 @@ extension SMB2Client {
         }
     }
     
-    var password: String {
+    var password: String? {
         get {
-            (try? withThreadSafeContext { $0.pointee.password.map(String.init(cString:)) }) ?? ""
+            try? withThreadSafeContext { $0.pointee.password.map(String.init(cString:)) }
         }
         set {
             try? withThreadSafeContext { context in
-                smb2_set_password(context, newValue != "" ? newValue : nil)
+                smb2_set_password(context, newValue)
             }
         }
     }
