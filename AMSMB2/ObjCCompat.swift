@@ -14,7 +14,7 @@ extension SMB2Manager {
     /// SMB2 Share URL.
     @available(swift, obsoleted: 1.0)
     @objc(url)
-    var __url: URL { url }
+    public var __url: URL { url }
     
     /// The timeout interval to use when doing an operation until getting response. Default value is 60 seconds.
     /// Set this to 0, a negative value, or any non-finite value in order to disable it.
