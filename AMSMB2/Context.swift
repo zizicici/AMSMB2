@@ -32,7 +32,30 @@ final class SMB2Client: CustomReflectable, @unchecked Sendable {
     /// for its full duration.
     private var isServicing = false
 
-    init() throws {
+    final class Timeout: @unchecked Sendable {
+        private let lock = NSLock()
+        private var seconds: Int32
+
+        init(_ value: TimeInterval = 0) { seconds = SMB2Client.clampedTimeout(value) }
+
+        var value: TimeInterval {
+            get {
+                lock.lock()
+                defer { lock.unlock() }
+                return TimeInterval(seconds)
+            }
+            set {
+                lock.lock()
+                seconds = SMB2Client.clampedTimeout(newValue)
+                lock.unlock()
+            }
+        }
+    }
+
+    private let configuredTimeout: Timeout
+
+    init(timeout: Timeout = Timeout()) throws {
+        self.configuredTimeout = timeout
         self.context = try smb2_init_context().unwrap()
     }
 
@@ -106,14 +129,8 @@ extension SMB2Client {
     }
     
     var timeout: TimeInterval {
-        get {
-            (try? withThreadSafeContext { TimeInterval($0.pointee.timeout) }) ?? 0
-        }
-        set {
-            try? withThreadSafeContext { context in
-                smb2_set_timeout(context, SMB2Client.clampedTimeout(newValue))
-            }
-        }
+        get { configuredTimeout.value }
+        set { configuredTimeout.value = newValue }
     }
 
     /// Seconds clamped into libsmb2's Int32: non-finite values disable the
@@ -523,15 +540,22 @@ extension SMB2Client {
             // Complete queued PDUs while caller-owned buffers are still alive.
             // A PDU already receiving a partial reply is no longer in these queues;
             // the backstop below must abort its context before unwinding.
-            if timeout > 0 {
-                smb2_timeout_pdus(try context.unwrap())
+            let interval = timeout
+            let context = try self.context.unwrap()
+            // Native PDU deadlines are fixed at submission. After a live change,
+            // use the Swift deadline for this exchange and rearm C on the next one.
+            if context.pointee.timeout != Int32(interval) {
+                smb2_set_timeout(context, 0)
+            }
+            if context.pointee.timeout > 0 {
+                smb2_timeout_pdus(context)
             }
             if cb.isFinished {
                 destroyContext()
                 break
             }
 
-            if timeout > 0, ProcessInfo.processInfo.systemUptime - startTime > timeout + 2 {
+            if interval > 0, ProcessInfo.processInfo.systemUptime - startTime > interval + 2 {
                 throw POSIXError(.timedOut, description: nil)
             }
             if pfd.revents == 0 { continue }
@@ -620,6 +644,7 @@ extension SMB2Client {
         throws -> (result: Int32, data: DataType)
     {
         try withThreadSafeContext { context -> (Int32, DataType) in
+            smb2_set_timeout(context, Int32(timeout))
             let cb = CBData()
             cb.client = self
             let cbPtr = Unmanaged.passRetained(cb).toOpaque()
@@ -682,6 +707,7 @@ extension SMB2Client {
         throws -> (status: UInt32, data: DataType)
     {
         try withThreadSafeContext { context -> (UInt32, DataType) in
+            smb2_set_timeout(context, Int32(timeout))
             let cb = CBData()
             cb.client = self
             let cbPtr = Unmanaged.passRetained(cb).toOpaque()

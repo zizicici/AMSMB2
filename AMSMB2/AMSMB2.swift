@@ -61,7 +61,7 @@ public class SMB2Manager: NSObject, NSSecureCoding, Codable, NSCopying, CustomRe
     private var clientState: (client: SMB2Client?, encrypted: Bool, timeout: TimeInterval) {
         clientLock.lock()
         defer { clientLock.unlock() }
-        return (_client, _clientEncrypted, _timeout)
+        return (_client, _clientEncrypted, configuredTimeout.value)
     }
 
     /// SMB2 Share URL.
@@ -72,7 +72,7 @@ public class SMB2Manager: NSObject, NSSecureCoding, Codable, NSCopying, CustomRe
     fileprivate let _user: String
     fileprivate let _password: String
     fileprivate let q: DispatchQueue
-    fileprivate var _timeout: TimeInterval
+    private let configuredTimeout: SMB2Client.Timeout
 
     fileprivate let connectLock = NSLock()
     fileprivate let operationLock = NSCondition()
@@ -82,33 +82,12 @@ public class SMB2Manager: NSObject, NSSecureCoding, Codable, NSCopying, CustomRe
     /// Set this to 0, a negative value, or any non-finite value in order to disable it.
     /// Positive values are rounded up to whole seconds and clamped to `Int32.max`.
     open var timeout: TimeInterval {
-        get {
-            // A destroyed context reads as 0 ("disabled"); fall back to the
-            // configured value so encode/copy of a failed manager do not
-            // round-trip into "timeouts disabled".
-            let state = clientState
-            if let client = state.client, client.isActive {
-                return client.timeout
-            }
-            return state.timeout
-        }
-        set {
-            // Non-finite/negative values are "disable", same as zero;
-            // normalizing here keeps libsmb2 from stamping PDUs with
-            // already-expired deadlines (its check is "non-zero", not
-            // "positive"), and the clamp keeps Int32 conversion finite.
-            let normalized = SMB2Manager.normalizedTimeout(newValue)
-            clientLock.lock()
-            _timeout = normalized
-            let client = _client
-            clientLock.unlock()
-            client?.timeout = normalized
-        }
+        get { configuredTimeout.value }
+        set { configuredTimeout.value = newValue }
     }
 
     static func normalizedTimeout(_ value: TimeInterval) -> TimeInterval {
-        guard value.isFinite, value > 0 else { return 0 }
-        return min(value.rounded(.up), TimeInterval(Int32.max))
+        TimeInterval(SMB2Client.clampedTimeout(value))
     }
 
     override public var debugDescription: String {
@@ -187,7 +166,7 @@ public class SMB2Manager: NSObject, NSSecureCoding, Codable, NSCopying, CustomRe
         self._workstation = workstation
         self._user = user
         self._password = credential?.password ?? ""
-        self._timeout = 60.0
+        self.configuredTimeout = .init(60)
         super.init()
     }
 
@@ -225,11 +204,11 @@ public class SMB2Manager: NSObject, NSSecureCoding, Codable, NSCopying, CustomRe
         // decodeDouble returns 0 for a missing key; 0 means "timeouts
         // disabled" here, so a stripped archive would hang every operation.
         if aDecoder.containsValue(forKey: CodingKeys.timeout.stringValue) {
-            self._timeout = SMB2Manager.normalizedTimeout(
+            self.configuredTimeout = .init(
                 aDecoder.decodeDouble(forKey: CodingKeys.timeout.stringValue)
             )
         } else {
-            self._timeout = 60
+            self.configuredTimeout = .init(60)
         }
         super.init()
     }
@@ -270,7 +249,7 @@ public class SMB2Manager: NSObject, NSSecureCoding, Codable, NSCopying, CustomRe
         self._workstation = try container.decodeIfPresent(String.self, forKey: .workstation) ?? ""
         self._user = try container.decodeIfPresent(String.self, forKey: .user) ?? ""
         self._password = try container.decodeIfPresent(String.self, forKey: .password) ?? ""
-        self._timeout = SMB2Manager.normalizedTimeout(
+        self.configuredTimeout = .init(
             try container.decodeIfPresent(TimeInterval.self, forKey: .timeout) ?? 60
         )
         super.init()
@@ -1655,11 +1634,10 @@ extension SMB2Manager {
         client.workstation = _workstation
         client.user = _user
         client.password = _password
-        client.timeout = clientState.timeout
     }
 
     private func connect(shareName: String, encrypted: Bool) throws -> SMB2Client {
-        let client = try SMB2Client()
+        let client = try SMB2Client(timeout: configuredTimeout)
         initClient(client, encrypted: encrypted)
         // IPv6 literal hosts need their brackets back: url.host strips
         // them, and libsmb2 splits host:port on the first colon.

@@ -67,6 +67,30 @@ final class SMB2LifetimeTests: XCTestCase {
         try smb.write(client: client, from: InputStream(data: Data([7])), toPath: "existing", offset: 3, progress: nil)
     }
 
+    func testEnablingTimeoutWakesAnAlreadyPendingRequest() throws {
+        let (client, peer) = try makeClient()
+        client.timeout = 0
+        let finished = expectation(description: "pending echo timed out")
+        DispatchQueue.global().async {
+            defer { finished.fulfill() }
+            do {
+                try client.echo()
+                XCTFail("Silent peer returned success")
+            } catch {
+                XCTAssertEqual((error as? POSIXError)?.code, .ETIMEDOUT)
+            }
+        }
+        defer { _ = close(peer) }
+        _ = try receivePacket(peer)
+        let updated = expectation(description: "setter returned while echo was pending")
+        DispatchQueue.global().async {
+            client.timeout = 1
+            updated.fulfill()
+        }
+        wait(for: [updated], timeout: 1)
+        wait(for: [finished], timeout: 6)
+    }
+
     func testPartialReadTimeoutAbortsBeforeLateBodyAndClose() throws {
         try checkPartialReadTimeout(absoluteOffset: nil)
     }
