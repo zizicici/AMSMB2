@@ -25,6 +25,15 @@ import Atomics
 import SMB2
 
 final class SMB2RegressionTests: XCTestCase {
+    func testRecursiveRemovalRequiresANamedItemBeforeOpeningTheShare() throws {
+        let client = try SMB2Client()
+        for path in ["", "/", ".", "folder/.", "folder/.."] {
+            XCTAssertThrowsError(try SMB2RemovalPlan(path, on: client)) {
+                XCTAssertEqual(($0 as? POSIXError)?.code, .EINVAL)
+            }
+        }
+    }
+
     func testInvalidPathsFailBeforeSubmittingFileOperations() throws {
         let client = try SMB2Client()
         let path = "name" + String(UnicodeScalar(0)) + "suffix"

@@ -175,6 +175,11 @@ final class SMB2RemovalPlan {
 
     init(_ path: String, on client: SMB2Client, requireDirectory: Bool = false) throws {
         self.client = client
+        // The share root and the directory entries "." and ".." cannot be
+        // removed. Reject them before a recursive walk can delete children.
+        guard let name = path.smbPathComponents.last, name != ".", name != ".." else {
+            throw POSIXError(.EINVAL)
+        }
         let root = try Item(root: path, on: client)
         if requireDirectory, root.type == .file { throw POSIXError(.ENOTDIR) }
         var pending: [Step] = [.visit(root)]
