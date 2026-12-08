@@ -795,14 +795,16 @@ class SMB2ManagerTests: XCTestCase, @unchecked Sendable {
 
     func testMove() async throws {
         let smb = SMB2Manager(url: server, credential: credential)!
+        let source = folderName()
+        let destination = folderName(postfix: "Dest")
         addTeardownBlock {
-            try? await smb.removeFile(atPath: folderName())
-            try? await smb.removeFile(atPath: folderName(postfix: "Dest"))
+            try? await smb.removeDirectory(atPath: source, recursive: false)
+            try? await smb.removeDirectory(atPath: destination, recursive: false)
         }
 
         try await smb.connectShare(name: share, encrypted: encrypted)
-        try await smb.createDirectory(atPath: folderName())
-        try await smb.moveItem(atPath: folderName(), toPath: folderName(postfix: "Dest"))
+        try await smb.createDirectory(atPath: source)
+        try await smb.moveItem(atPath: source, toPath: destination)
     }
 
     func testRecursiveCopyRemove() async throws {
