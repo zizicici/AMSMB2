@@ -192,6 +192,21 @@ final class SMB2RegressionTests: XCTestCase {
 
     // MARK: customMirror shows domain/workstation only when set, once each
 
+    func testOutputStreamWritesEveryByteAfterShortWrites() throws {
+        final class PartialOutput: OutputStream {
+            var received = Data()
+            override func write(_ buffer: UnsafePointer<UInt8>, maxLength len: Int) -> Int {
+                let count = min(3, len)
+                received.append(buffer, count: count)
+                return count
+            }
+        }
+        let output = PartialOutput(toMemory: ())
+        let data = Data(0..<20)
+        try output.writeAll(data)
+        XCTAssertEqual(output.received, data)
+    }
+
     func testDebugOutputRedactsURLPassword() throws {
         let url = try XCTUnwrap(URL(string: "smb://user:sample%2Dsecret@server/share"))
         let manager = try XCTUnwrap(SMB2Manager(url: url, credential: nil))

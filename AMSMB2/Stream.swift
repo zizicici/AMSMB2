@@ -39,13 +39,19 @@ extension InputStream {
 }
 
 extension OutputStream {
-    func write<DataType: DataProtocol>(_ data: DataType) throws -> Int {
-        var buffer = Array(data)
-        let result = write(&buffer, maxLength: buffer.count)
-        if result < 0 {
-            throw streamError ?? POSIXError(.ioError, description: "Unknown stream error.")
-        } else {
-            return result
+    func writeAll(_ data: Data) throws {
+        try data.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
+            let bytes = raw.bindMemory(to: UInt8.self)
+            guard let start = bytes.baseAddress else { return }
+            var offset = 0
+            while offset < bytes.count {
+                let remaining = bytes.count - offset
+                let count = write(start.advanced(by: offset), maxLength: remaining)
+                guard count > 0, count <= remaining else {
+                    throw streamError ?? POSIXError(.ioError, description: "Output stream could not complete the write.")
+                }
+                offset += count
+            }
         }
     }
 }

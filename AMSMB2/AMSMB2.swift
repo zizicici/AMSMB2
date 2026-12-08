@@ -2009,13 +2009,8 @@ extension SMB2Manager {
                 if data.isEmpty {
                     break
                 }
-                let written = try stream.write(data)
-                guard written == data.count else {
-                    throw POSIXError(
-                        .ioError, description: "Inconsistency in reading from SMB file handle."
-                    )
-                }
-                sent += Int64(written)
+                try stream.writeAll(data)
+                sent += Int64(data.count)
                 shouldContinue = progress?(sent, size) ?? true
             }
         }
