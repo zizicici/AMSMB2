@@ -111,6 +111,7 @@ final class SMB2FileHandle: @unchecked Sendable {
         createDisposition: CreateDisposition,
         createOptions: CreateOptions = [], since start: TimeInterval? = nil, on client: SMB2Client
     ) throws {
+        try path.validateCString()
         var leaseData = opLock.leaseContext.map { Data($0.regions.joined()) } ?? .init()
         let (_, result) = try path.trimmedPath.withCString { path in
             try client.async_await_pdu(since: start, dataHandler: SMB2FileID.init) {
@@ -178,6 +179,7 @@ final class SMB2FileHandle: @unchecked Sendable {
         lock: OpLock = .none,
         on client: SMB2Client
     ) throws {
+        try path.validateCString()
         let (_, handle) = try client.async_await(dataHandler: OpaquePointer.init) {
             context, cbPtr -> Int32 in
             let flags = mode.rawValue | options.rawValue

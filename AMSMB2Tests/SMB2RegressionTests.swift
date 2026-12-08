@@ -25,6 +25,22 @@ import Atomics
 import SMB2
 
 final class SMB2RegressionTests: XCTestCase {
+    func testInvalidPathsFailBeforeSubmittingFileOperations() throws {
+        let client = try SMB2Client()
+        let path = "name" + String(UnicodeScalar(0)) + "suffix"
+        for operation: () throws -> Void in [
+            { _ = try SMB2FileHandle(forReadingAtPath: path, on: client) },
+            { _ = try SMB2RemovalPlan(path, on: client) },
+            { _ = try client.stat(path) },
+            { try client.rename("name", to: path) },
+            { try client.resize(path, to: 0) },
+        ] {
+            XCTAssertThrowsError(try operation()) {
+                XCTAssertEqual(($0 as? POSIXError)?.code, .EINVAL)
+            }
+        }
+    }
+
     func testCopyParentIdentifiesOnlyKnownDirectories() {
         let directory: [URLResourceKey: any Sendable] = [.isDirectoryKey: NSNumber(value: true),
                                                          .documentIdentifierKey: NSNumber(value: 27)]

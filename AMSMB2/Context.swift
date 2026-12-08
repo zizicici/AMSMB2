@@ -304,6 +304,9 @@ extension SMB2Client {
     /// intact and NTLM_USER_FILE is not re-read at connect time. A non-nil
     /// value — even an empty string — overwrites the configured username.
     func connect(server: String, share: String, user: String?) throws {
+        try server.validateCString()
+        try share.validateCString()
+        try user?.validateCString()
         try async_await { context, cbPtr -> Int32 in
             smb2_connect_share_async(
                 context, server, share, user, SMB2Client.generic_handler, cbPtr
@@ -370,6 +373,7 @@ extension SMB2Client {
     }
 
     func stat(_ path: String) throws -> smb2_stat_64 {
+        try path.validateCString()
         var st = smb2_stat_64()
         // libsmb2 writes the result while servicing the reply, after submission returns.
         try withUnsafeMutablePointer(to: &st) { output in
@@ -398,6 +402,7 @@ extension SMB2Client {
     }
 
     func statvfs(_ path: String) throws -> smb2_statvfs {
+        try path.validateCString()
         var st = smb2_statvfs()
         try withUnsafeMutablePointer(to: &st) { output in
             try awaitMetadata { context, callback, cbPtr in
@@ -408,12 +413,14 @@ extension SMB2Client {
     }
 
     func readlink(_ path: String) throws -> String {
-        try async_await(dataHandler: String.init) { context, cbPtr -> Int32 in
+        try path.validateCString()
+        return try async_await(dataHandler: String.init) { context, cbPtr -> Int32 in
             smb2_readlink_async(context, path.trimmedPath, SMB2Client.generic_handler, cbPtr)
         }.data
     }
     
     func symlink(_ path: String, to destination: String) throws {
+        try destination.validateCString()
         // Mirrors libsmb2: an absolute target gets the NT object-manager
         // prefix and must not carry SMB2_SYMLINK_FLAG_RELATIVE, or the
         // server resolves it against the link's own directory
@@ -452,18 +459,21 @@ extension SMB2Client {
 
 extension SMB2Client {
     func mkdir(_ path: String) throws {
+        try path.validateCString()
         try async_await { context, cbPtr -> Int32 in
             smb2_mkdir_async(context, path.trimmedPath, SMB2Client.generic_handler, cbPtr)
         }
     }
 
     func rmdir(_ path: String) throws {
+        try path.validateCString()
         try async_await { context, cbPtr -> Int32 in
             smb2_rmdir_async(context, path.trimmedPath, SMB2Client.generic_handler, cbPtr)
         }
     }
     
     func unlink(_ path: String, type: smb2_stat_64.ResourceType = .file) throws {
+        try path.validateCString()
         switch type {
         case .directory:
             throw POSIXError(.invalidArgument, description: "Use rmdir() to delete a directory.")
@@ -485,6 +495,8 @@ extension SMB2Client {
     }
 
     func rename(_ path: String, to newPath: String) throws {
+        try path.validateCString()
+        try newPath.validateCString()
         try async_await { context, cbPtr -> Int32 in
             smb2_rename_async(
                 context, path.trimmedPath, newPath.trimmedPath, SMB2Client.generic_handler, cbPtr
@@ -493,6 +505,7 @@ extension SMB2Client {
     }
 
     func resize(_ path: String, to newSize: UInt64) throws {
+        try path.validateCString()
         try async_await { context, cbPtr -> Int32 in
             smb2_truncate_async(
                 context, path.trimmedPath, newSize, SMB2Client.generic_handler, cbPtr

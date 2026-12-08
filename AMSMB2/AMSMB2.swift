@@ -1436,6 +1436,7 @@ public class SMB2Manager: NSObject, NSSecureCoding, Codable, NSCopying, CustomRe
         completionHandler: SimpleCompletionHandler
     ) {
         with(completionHandler: completionHandler) { client in
+            try url.path.validateCString()
             guard try url.checkResourceIsReachable(), url.isFileURL,
                   let stream = InputStream(url: url)
             else {
@@ -1520,6 +1521,7 @@ public class SMB2Manager: NSObject, NSSecureCoding, Codable, NSCopying, CustomRe
         completionHandler: SimpleCompletionHandler
     ) {
         with(completionHandler: completionHandler) { client in
+            try url.path.validateCString()
             guard url.isFileURL, let stream = OutputStream(url: url, append: false) else {
                 throw POSIXError(
                     .ioError,

@@ -303,6 +303,10 @@ extension CharacterSet {
 }
 
 extension String {
+    func validateCString() throws {
+        guard !utf8.contains(0) else { throw POSIXError(.EINVAL) }
+    }
+
     var smbPathComponents: [String] {
         components(separatedBy: .pathSeparator).filter { !$0.isEmpty }
     }
