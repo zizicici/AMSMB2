@@ -1280,11 +1280,17 @@ public class SMB2Manager: NSObject, NSSecureCoding, Codable, NSCopying, CustomRe
         chunkSize: Int = 0, progress: WriteProgressHandler,
         completionHandler: SimpleCompletionHandler
     ) where S: AsyncSequence & Sendable, S.Element: DataProtocol, S: SendableMetatype, S.Element: SendableMetatype, S.AsyncIterator: SendableMetatype {
+        upload(AsyncInputStream(stream: stream), toPath: path, chunkSize: chunkSize,
+               progress: progress, completionHandler: completionHandler)
+    }
+
+    private func upload<S>(
+        _ input: AsyncInputStream<S>, toPath path: String, chunkSize: Int,
+        progress: WriteProgressHandler, completionHandler: SimpleCompletionHandler
+    ) {
         with(completionHandler: completionHandler) { client in
-            try self.write(
-                client: client, from: AsyncInputStream(stream: stream), toPath: path, chunkSize: chunkSize,
-                progress: progress
-            )
+            if let error = input.streamError { throw error }
+            try self.write(client: client, from: input, toPath: path, chunkSize: chunkSize, progress: progress)
         }
     }
 
@@ -1292,6 +1298,8 @@ public class SMB2Manager: NSObject, NSSecureCoding, Codable, NSCopying, CustomRe
      Creates and writes input stream to file. With reporting progress per chunk.
 
      - Note: Data saved in server maybe truncated when an error is thrown.
+     - Note: Cancelling the task interrupts a wait for input and requests cancellation
+       of its producer. An in-flight SMB operation can take until its network timeout.
 
      - Important: Stream will be closed eventually if is not already opened when passed.
 
@@ -1314,11 +1322,15 @@ public class SMB2Manager: NSObject, NSSecureCoding, Codable, NSCopying, CustomRe
     open func write<S>(
         stream: S, toPath path: String, progress: WriteProgressHandler
     ) async throws where S: AsyncSequence & Sendable, S.Element: DataProtocol, S: SendableMetatype, S.Element: SendableMetatype, S.AsyncIterator: SendableMetatype {
-        try await withCheckedThrowingContinuation { continuation in
-            write(
-                stream: stream, toPath: path, progress: progress,
-                completionHandler: asyncHandler(continuation)
-            )
+        try Task.checkCancellation()
+        let input = AsyncInputStream(stream: stream)
+        try await withTaskCancellationHandler { @Sendable [self] in
+            try await withCheckedThrowingContinuation { continuation in
+                upload(input, toPath: path, chunkSize: 0, progress: progress,
+                       completionHandler: asyncHandler(continuation))
+            }
+        } onCancel: {
+            input.cancel()
         }
     }
 

@@ -157,6 +157,21 @@ final class SMB2RegressionTests: XCTestCase {
         wait(for: [finished], timeout: 10)
     }
 
+    func testAlreadyCancelledUploadReturnsCancellationBeforeConnecting() async throws {
+        let smb = try XCTUnwrap(SMB2Manager(url: URL(string: "smb://localhost")!, credential: nil))
+        let upload = Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            let source = AsyncStream<Data> { $0.finish() }
+            try await smb.write(stream: source, toPath: "file", progress: nil)
+        }
+        do {
+            try await upload.value
+            XCTFail("Cancelled upload returned success")
+        } catch {
+            XCTAssertTrue(error is CancellationError, "Unexpected upload error: \(error)")
+        }
+    }
+
     func test_AsyncInputStreamCloseInterruptsBlockedRead() {
         let base = AsyncStream<Data> { continuation in
             // Never yields, never finishes.

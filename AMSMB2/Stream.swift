@@ -93,8 +93,8 @@ private struct SendableEraser: @unchecked Sendable {
 }
 
 public class AsyncInputStream<Seq>: InputStream, @unchecked Sendable where Seq: AsyncSequence, Seq.Element: DataProtocol, Seq: SendableMetatype, Seq.Element: SendableMetatype, Seq.AsyncIterator: SendableMetatype {
-    private var stream: Seq
-    private var iterator: Seq.AsyncIterator
+    private let iterator: Seq.AsyncIterator
+    private var producer: Task<Void, Never>?
     private let condition = NSCondition()
 
     // All guarded by `condition`. `buffer` is only ever grown by append and
@@ -112,10 +112,12 @@ public class AsyncInputStream<Seq>: InputStream, @unchecked Sendable where Seq: 
     private var highWaterMark: Int { asyncInputStreamHighWaterMark }
 
     init(stream: Seq) {
-        self.stream = stream
         self.iterator = stream.makeAsyncIterator()
         super.init(data: Data())
-        prefetchData()
+    }
+
+    deinit {
+        producer?.cancel()
     }
 
     override public var streamStatus: Stream.Status {
@@ -134,15 +136,29 @@ public class AsyncInputStream<Seq>: InputStream, @unchecked Sendable where Seq: 
         condition.lock()
         if status == .notOpen {
             status = .open
+            producer = prefetchData()
         }
         condition.unlock()
     }
 
     override public func close() {
+        close(error: nil)
+    }
+
+    func cancel() {
+        close(error: CancellationError())
+    }
+
+    private func close(error: (any Error)?) {
         condition.lock()
+        if let error { theError = error }
         status = .closed
+        let task = producer
+        producer = nil
         condition.broadcast()
         condition.unlock()
+        // Cancellation can synchronously invoke an upstream termination handler.
+        task?.cancel()
     }
 
     override public func read(_ buffer: UnsafeMutablePointer<UInt8>, maxLength len: Int) -> Int {
@@ -198,7 +214,7 @@ public class AsyncInputStream<Seq>: InputStream, @unchecked Sendable where Seq: 
                 status = .atEnd
                 return 0
             }
-            _ = condition.wait(until: Date().addingTimeInterval(0.05))
+            condition.wait()
         }
     }
 
@@ -219,12 +235,6 @@ public class AsyncInputStream<Seq>: InputStream, @unchecked Sendable where Seq: 
         // can never free up (the consumer cannot drain what was never
         // buffered) and deadlock the stream.
         return buffered == 0 || buffered + count <= highWaterMark
-    }
-
-    private func prefetchIsClosed() -> Bool {
-        condition.lock()
-        defer { condition.unlock() }
-        return status == .closed
     }
 
     /// Appends a chunk, waking a blocked reader. Returns false when the
@@ -255,40 +265,26 @@ public class AsyncInputStream<Seq>: InputStream, @unchecked Sendable where Seq: 
         condition.broadcast()
     }
 
-    private func prefetchData() {
+    private func prefetchData() -> Task<Void, Never> {
         // [weak self]: a producer parked in next() forever must not pin the
         // stream (and its residual buffer) after the consumer went away.
         // self is re-resolved per block, so the strong reference only spans
         // the chunk handoff, never the await.
-        // Seq.AsyncIterator is only SendableMetaatype-constrained; the
-        // unchecked cast mirrors how init() already hands the sequence to
-        // this task. The iterator is confined to this one task.
         let capturedIterator = SendableEraser(iterator)
-        Task { @Sendable [weak self] in
+        return Task { @Sendable [weak self] in
             var iterator = capturedIterator.value as! Seq.AsyncIterator
-            while true {
-                do {
-                guard let data = try await iterator.next() else { break }
-                // Materialize once: Data(data) is a full copy for generic
-                // DataProtocol elements, and the wait loop below used to pay
-                // it on every 20ms poll.
-                let chunk = Data(data)
-                spaceWait: while true {
-                    guard let self else { return }
-                    if self.prefetchHasSpace(for: chunk.count) { break spaceWait }
-                    guard !self.prefetchIsClosed() else { return }
-                    try? await Task.sleep(nanoseconds: 20_000_000)
+            do {
+                while !Task.isCancelled, let data = try await iterator.next() {
+                    let chunk = Data(data)
+                    while self?.prefetchHasSpace(for: chunk.count) == false {
+                        try await Task.sleep(nanoseconds: 20_000_000)
+                    }
+                    guard self?.prefetchAppend(chunk) == true else { return }
                 }
-                guard let self else { return }
-                guard self.prefetchAppend(chunk) else { return }
-                } catch {
-                    guard let self else { return }
-                    self.producerDidFinish(error: error)
-                    return
-                }
+                self?.producerDidFinish(error: nil)
+            } catch {
+                self?.producerDidFinish(error: error)
             }
-            guard let self else { return }
-            self.producerDidFinish(error: nil)
         }
     }
 }

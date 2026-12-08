@@ -611,6 +611,49 @@ class SMB2ManagerTests: XCTestCase, @unchecked Sendable {
         XCTAssert(FileManager.default.contentsEqual(atPath: url.path, andPath: dlURL.path))
     }
     
+    func testCancelledUploadWakesReaderAndAllowsGracefulDisconnect() async throws {
+        let smb = SMB2Manager(url: server, credential: credential)!
+        let path = fileName()
+        let share = self.share
+        let encrypted = self.encrypted
+        try await smb.connectShare(name: share, encrypted: encrypted)
+        addTeardownBlock {
+            try? await smb.connectShare(name: share, encrypted: encrypted)
+            try? await smb.removeFile(atPath: path)
+        }
+
+        let firstWrite = expectation(description: "first chunk written")
+        let producerCancelled = expectation(description: "upstream iterator cancelled")
+        let uploadEnded = expectation(description: "upload returned CancellationError")
+        let disconnected = expectation(description: "graceful disconnect completed")
+        let (source, continuation) = AsyncStream<Data>.makeStream()
+        continuation.onTermination = { termination in
+            if case .cancelled = termination { producerCancelled.fulfill() }
+        }
+        continuation.yield(Data([1]))
+        defer { continuation.finish() } // Unblock the upload even if an assertion fails.
+
+        let upload = Task {
+            defer { uploadEnded.fulfill() }
+            do {
+                try await smb.write(stream: source, toPath: path) { _ in
+                    firstWrite.fulfill()
+                    return true
+                }
+                XCTFail("Cancelled upload returned success")
+            } catch {
+                XCTAssertTrue(error is CancellationError, "Unexpected upload error: \(error)")
+            }
+        }
+        await fulfillment(of: [firstWrite], timeout: 10)
+        smb.disconnectShare(gracefully: true) { error in
+            XCTAssertNil(error)
+            disconnected.fulfill()
+        }
+        upload.cancel()
+        await fulfillment(of: [producerCancelled, uploadEnded, disconnected], timeout: 10)
+    }
+
     func testSimultaneousUpload() async throws {
         let redownload = false
         let fileNums = 5
