@@ -339,9 +339,17 @@ extension SMB2Client {
 
 extension SMB2Client {
     func shareEnum() throws -> [SMB2Share] {
-        try async_await(dataHandler: [SMB2Share].init) { context, cbPtr -> Int32 in
+        let (status, shares) = try async_await(dataHandler: [SMB2Share].init) { context, cbPtr -> Int32 in
             smb2_share_enum_async(context, SMB2_SHARE_INFO_1, SMB2Client.generic_handler, cbPtr)
-        }.data
+        }
+        // The callback owns the reply even for a positive srvsvc WERROR.
+        // The parser has already released it; never publish a partial list.
+        guard status == 0 else {
+            throw NSError(domain: "AMSMB2.SRVSVC.WERROR", code: Int(status), userInfo: [
+                NSLocalizedDescriptionKey: "Share enumeration failed with Windows error \(status)."
+            ])
+        }
+        return shares
     }
 }
 

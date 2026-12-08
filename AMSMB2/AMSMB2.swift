@@ -1685,9 +1685,10 @@ extension SMB2Manager {
         handler: @Sendable @escaping (_ client: SMB2Client) throws -> T
     ) {
         perform({
-            // The unpublished IPC$ connection belongs to this operation.
+            // The private IPC$ session has no other users. Release its transport
+            // locally so a completed RPC never waits for extra teardown replies.
             let client = try self.connect(shareName: shareName, encrypted: encrypted)
-            defer { try? client.disconnect() }
+            defer { client.destroyContext() }
             return try handler(client)
         }, completion: completionHandler)
     }
