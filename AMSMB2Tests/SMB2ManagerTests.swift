@@ -316,6 +316,16 @@ class SMB2ManagerTests: XCTestCase, @unchecked Sendable {
         }
         XCTAssertEqual(collected, data)
         XCTAssertGreaterThan(chunks, 1)
+
+        let shared: AsyncThrowingStream<Data, any Error> = smb.contents(atPath: file, range: 0..<1)
+        @Sendable func pull() async throws -> Data? {
+            var iterator = shared.makeAsyncIterator()
+            return try await iterator.next()
+        }
+        async let first = pull()
+        async let second = pull()
+        let received = try await [first, second].compactMap { $0 }
+        XCTAssertEqual(received, [Data(data.prefix(1))])
     }
     
     func testAppendTruncatesExtendsAndRequiresAnExistingFile() async throws {

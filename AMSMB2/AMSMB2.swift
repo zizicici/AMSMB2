@@ -1075,16 +1075,12 @@ public class SMB2Manager: NSObject, NSSecureCoding, Codable, NSCopying, CustomRe
         let client = self.client
 
         let cursor = SMB2StreamReadCursor(client: client, path: path, offset: range.lowerBound, upperBound: range.upperBound)
+        let reads = DispatchQueue(label: "AMSMB2.stream.read", target: .global())
         return AsyncThrowingStream(unfolding: { () async throws -> Data? in
-            // Hop the blocking read off the consumer's cooperative thread
-            // onto a GCD thread (where the eager producer this replaces used
-            // to run); the consumer suspends instead of blocking. Iteration
-            // is serial per the stream contract, so the cursor is pulled one
-            // chunk at a time. A consumer that abandons the stream mid-way
-            // leaves the handle to the client's destroy sweep, like every
-            // other unclosed handle.
+            // Separate iterators can pull the same stream. Keep the cursor on
+            // one serial queue and leave the caller's cooperative thread free.
             try await withCheckedThrowingContinuation { continuation in
-                DispatchQueue.global().async {
+                reads.async {
                     do {
                         continuation.resume(returning: try cursor.nextChunk())
                     } catch {
@@ -1944,9 +1940,7 @@ extension SMB2Manager {
 }
 
 
-/// Pulls `contents(atPath:range:)`'s stream one chunk at a time. Every
-/// access happens on the GCD thread a pull hops to; pulls are serial per
-/// the stream contract, hence @unchecked Sendable.
+/// The stream's serial queue owns the file handle, offset and terminal state.
 final class SMB2StreamReadCursor: @unchecked Sendable {
     let client: SMB2Client?
     let path: String
