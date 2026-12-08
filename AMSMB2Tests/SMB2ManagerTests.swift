@@ -100,6 +100,39 @@ class SMB2ManagerTests: XCTestCase, @unchecked Sendable {
         await fulfillment(of: [disconnected, reconnected, finished], timeout: 30)
     }
 
+    func testGracefulDisconnectWaitsForOldWorkAndPreservesTheNewSession() async throws {
+        let smb = try XCTUnwrap(SMB2Manager(url: server, credential: credential))
+        try await smb.connectShare(name: share, encrypted: encrypted)
+        let old = AsyncThrowingStream<Data, any Error>.makeStream()
+        let new = AsyncThrowingStream<Data, any Error>.makeStream()
+        defer {
+            old.continuation.finish(throwing: CancellationError())
+            new.continuation.finish(throwing: CancellationError())
+        }
+        let oldWork = expectation(description: "old upload completed")
+        let closed = expectation(description: "old session closed")
+        let newWork = expectation(description: "new upload completed")
+        // Both uploads wait for their first element before opening a remote file.
+        smb.write(stream: old.stream, toPath: UUID().uuidString, progress: nil) { error in
+            XCTAssertTrue(error is CancellationError)
+            oldWork.fulfill()
+        }
+        smb.disconnectShare(gracefully: true) { error in
+            XCTAssertNil(error)
+            closed.fulfill()
+        }
+        try await smb.connectShare(name: share, encrypted: encrypted)
+        smb.write(stream: new.stream, toPath: UUID().uuidString, progress: nil) { error in
+            XCTAssertTrue(error is CancellationError)
+            newWork.fulfill()
+        }
+        old.continuation.finish(throwing: CancellationError())
+        await fulfillment(of: [oldWork, closed], timeout: 5)
+        try await smb.echo()
+        new.continuation.finish(throwing: CancellationError())
+        await fulfillment(of: [newWork], timeout: 5)
+    }
+
     func testFailedShareSwitchPreservesConnectedShare() async throws {
         let smb = SMB2Manager(url: server, credential: credential)!
         try await smb.connectShare(name: share, encrypted: encrypted)

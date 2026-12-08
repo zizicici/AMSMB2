@@ -418,14 +418,17 @@ final class SMB2LifetimeTests: XCTestCase {
         }
         XCTAssertEqual(named, 0)
         XCTAssertEqual(listen(reserved, 128), 0)
+        let stopPeer = DispatchSemaphore(value: 0)
         let peerFinished = expectation(description: "Failing connect peer finished")
         DispatchQueue.global().async {
             defer { peerFinished.fulfill() }
-            for _ in 0..<100 {
+            // A disconnect can retire a queued connect before it opens a socket.
+            while stopPeer.wait(timeout: .now()) != .success {
                 var event = pollfd(fd: reserved, events: Int16(POLLIN), revents: 0)
-                guard poll(&event, 1, 10_000) > 0 else {
-                    return XCTFail("Timed out accepting the next test connection")
-                }
+                let result = poll(&event, 1, 100)
+                if result < 0 && errno == EINTR { continue }
+                guard result >= 0 else { return XCTFail("Could not poll the test listener") }
+                if result == 0 { continue }
                 let peer = accept(reserved, nil, nil)
                 guard peer >= 0 else { return XCTFail("Could not accept test connection") }
                 _ = close(peer)
@@ -450,7 +453,13 @@ final class SMB2LifetimeTests: XCTestCase {
                 _ = manager.debugDescription
             }
         }
+        done.enter()
+        manager.connectShare(name: "unavailable") { error in
+            XCTAssertNotNil(error)
+            done.leave()
+        }
         XCTAssertEqual(done.wait(timeout: .now() + 30), .success)
+        stopPeer.signal()
         wait(for: [peerFinished], timeout: 15)
     }
 }

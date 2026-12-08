@@ -25,6 +25,26 @@ import Atomics
 import SMB2
 
 final class SMB2RegressionTests: XCTestCase {
+    func testDisconnectRetiresPreviouslyQueuedConnectsWithoutAPublishedSession() async throws {
+        let manager = try XCTUnwrap(SMB2Manager(url: URL(string: "smb://127.0.0.1:1")!, credential: nil))
+        for graceful in [false, true] {
+            let connect = expectation(description: "old connect cancelled")
+            let disconnect = expectation(description: "disconnect completed")
+            manager.q.suspend()
+            manager.connectShare(name: "old") { error in
+                XCTAssertEqual((error as? POSIXError)?.code, .ECANCELED)
+                connect.fulfill()
+            }
+            manager.disconnectShare(gracefully: graceful) { error in
+                XCTAssertNil(error)
+                disconnect.fulfill()
+            }
+            manager.q.resume()
+            await fulfillment(of: [connect, disconnect], timeout: 5)
+            XCTAssertNil(manager.client)
+        }
+    }
+
     func testRecursiveRemovalRequiresANamedItemBeforeOpeningTheShare() throws {
         let client = try SMB2Client()
         for path in ["", "/", ".", "folder/.", "folder/.."] {

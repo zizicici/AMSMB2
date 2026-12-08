@@ -37,31 +37,52 @@ public class SMB2Manager: NSObject, NSSecureCoding, Codable, NSCopying, CustomRe
     fileprivate typealias CopyProgressHandler = (@Sendable
         (_ bytes: Int64, _ soFar: Int64, _ total: Int64) -> Int64?)?
 
+    private struct Session: Sendable {
+        let client: SMB2Client
+        let encrypted: Bool
+    }
+
+    /// A disconnect retires these requests. Later operations have a separate group and connect lock.
+    private final class Requests: Sendable {
+        let operations = DispatchGroup()
+        let connectLock = NSLock()
+    }
+
     private let clientLock = NSLock()
-    private var _client: SMB2Client?
-    private var _clientEncrypted = false
+    private var session: Session?
+    private var requests = Requests()
 
     var client: SMB2Client? {
         get { clientState.client }
     }
 
+    private func currentSession(for submitted: Requests) throws -> Session? {
+        clientLock.lock()
+        defer { clientLock.unlock() }
+        guard requests === submitted else { throw POSIXError(.ECANCELED) }
+        return session
+    }
+
     /// Connects must record the connection's encryption alongside it:
     /// `connectShare(name:encrypted:)` must not hand back a live
     /// connection negotiated with a different encryption mode.
-    private func setClient(_ client: SMB2Client?, encrypted: Bool) {
+    private func setClient(_ client: SMB2Client, encrypted: Bool, for submitted: Requests) throws {
         clientLock.lock()
-        let previous = _client
-        _client = client
-        _clientEncrypted = encrypted
+        guard requests === submitted else {
+            clientLock.unlock()
+            throw POSIXError(.ECANCELED)
+        }
+        let previous = session
+        session = Session(client: client, encrypted: encrypted)
         clientLock.unlock()
         // Client destruction may acquire the context lock and perform I/O.
         withExtendedLifetime(previous) {}
     }
 
-    private var clientState: (client: SMB2Client?, encrypted: Bool, timeout: TimeInterval) {
+    private var clientState: (client: SMB2Client?, timeout: TimeInterval) {
         clientLock.lock()
         defer { clientLock.unlock() }
-        return (_client, _clientEncrypted, configuredTimeout.value)
+        return (session?.client, configuredTimeout.value)
     }
 
     /// SMB2 Share URL.
@@ -114,9 +135,6 @@ public class SMB2Manager: NSObject, NSSecureCoding, Codable, NSCopying, CustomRe
     let q: DispatchQueue
     private let configuredTimeout: SMB2Client.Timeout
 
-    fileprivate let connectLock = NSLock()
-    fileprivate let operationLock = NSCondition()
-    fileprivate var operationCount: Int = 0
 
     /// The timeout interval to use when doing an operation until getting response. Default value is 60 seconds.
     /// Set this to 0, a negative value, or any non-finite value in order to disable it.
@@ -288,13 +306,13 @@ public class SMB2Manager: NSObject, NSSecureCoding, Codable, NSCopying, CustomRe
     open func connectShare(
         name: String, encrypted: Bool = false, completionHandler: SimpleCompletionHandler
     ) {
-        with(completionHandler: completionHandler) {
-            self.connectLock.lock()
-            defer { self.connectLock.unlock() }
-            let state = self.clientState
+        perform({ requests, _ in
+            requests.connectLock.lock()
+            defer { requests.connectLock.unlock() }
+            let state = try self.currentSession(for: requests)
             var client: SMB2Client
-            if let current = state.client, current.isActive, current.share?.utf8.elementsEqual(name.utf8) == true,
-                state.encrypted == encrypted
+            if let current = state?.client, current.isActive, current.share?.utf8.elementsEqual(name.utf8) == true,
+                state?.encrypted == encrypted
             {
                 client = current
             } else {
@@ -308,8 +326,8 @@ public class SMB2Manager: NSObject, NSSecureCoding, Codable, NSCopying, CustomRe
                 client = try self.connect(shareName: name, encrypted: encrypted)
                 try client.echo()
             }
-            self.setClient(client, encrypted: encrypted)
-        }
+            try self.setClient(client, encrypted: encrypted, for: requests)
+        }, completion: Self.simpleResult(completionHandler))
     }
 
     /**
@@ -335,37 +353,40 @@ public class SMB2Manager: NSObject, NSSecureCoding, Codable, NSCopying, CustomRe
      Disconnects from a share.
 
      - Parameters:
-       - gracefully: waits until all queued operations are done before disconnecting from server. Default value is `false`.
+       - gracefully: Wait for operations submitted before this disconnect. Default value is `false`.
        - completionHandler: closure will be run after enumerating is completed.
 
-     - Important: Disconnecting when an operation is in progress may cause disgraceful termination of operation.
+     The manager releases the current session when this method is called. A subsequent connection
+     may proceed during cleanup. Earlier pending connects cannot publish a session after this call.
      */
     open func disconnectShare(
         gracefully: Bool = false, completionHandler: SimpleCompletionHandler = nil
     ) {
-        q.async {
+        clientLock.lock()
+        let target = session
+        let submitted = requests
+        let next = Requests()
+        // A later graceful disconnect also waits for still-running work from an
+        // earlier retirement. New operations can start immediately on their own connection.
+        if submitted.operations.wait(timeout: .now()) == .timedOut {
+            next.operations.enter()
+            submitted.operations.notify(queue: q) { next.operations.leave() }
+        }
+        requests = next
+        session = nil
+        clientLock.unlock()
+        let close: @Sendable () -> Void = {
             do {
-                // Wait for in-flight operations before taking connectLock: a queued
-                // connectShare holds an operation count while waiting for this lock,
-                // so taking connectLock first would deadlock the pair.
-                if gracefully {
-                    self.operationLock.lock()
-                    while self.operationCount > 0 {
-                        self.operationLock.wait()
-                    }
-                    self.operationLock.unlock()
-                }
-                do {
-                    self.connectLock.lock()
-                    defer { self.connectLock.unlock() }
-                    let client = self.client
-                    self.setClient(nil, encrypted: false)
-                    try client?.disconnect()
-                }
+                try target?.client.disconnect()
                 completionHandler?(nil)
             } catch {
                 completionHandler?(error)
             }
+        }
+        if gracefully {
+            submitted.operations.notify(queue: q, execute: close)
+        } else {
+            q.async(execute: close)
         }
     }
 
@@ -373,9 +394,10 @@ public class SMB2Manager: NSObject, NSSecureCoding, Codable, NSCopying, CustomRe
      Disconnects from a share.
 
      - Parameters:
-       - gracefully: waits until all queued operations are done before disconnecting from server. Default value is `false`.
+       - gracefully: Wait for operations submitted before this disconnect. Default value is `false`.
 
-     - Important: Disconnecting when an operation is in progress may cause disgraceful termination of operation.
+     The manager releases the current session when this method is called. A subsequent connection
+     may proceed during cleanup. Earlier pending connects cannot publish a session after this call.
      */
     open func disconnectShare(gracefully: Bool = false) async throws {
         try await withCheckedThrowingContinuation { continuation in
@@ -1059,7 +1081,7 @@ public class SMB2Manager: NSObject, NSSecureCoding, Codable, NSCopying, CustomRe
      consumer asks for the next element, so memory stays at one chunk no matter
      how slow the consumer is or how large the file is. An error surfaced by a
      failing read ends the iteration at that point (earlier chunks stay with the
-     consumer); iteration does not register with the manager's operation count,
+     consumer); iteration does not register as a pending manager operation,
      so `disconnectShare(gracefully: true)` does not wait for it and the next
      pull fails once the connection is down. A stream abandoned mid-iteration
      has its file handle closed asynchronously when the stream is released.
@@ -1593,18 +1615,17 @@ public class SMB2Manager: NSObject, NSSecureCoding, Codable, NSCopying, CustomRe
 
 extension SMB2Manager {
     private func perform<T>(
-        _ operation: @Sendable @escaping () throws -> T,
+        _ operation: @Sendable @escaping (Requests, Session?) throws -> T,
         completion: @Sendable @escaping (Result<T, any Error>) -> Void
     ) {
-        operationLock.lock()
-        operationCount += 1
-        operationLock.unlock()
+        clientLock.lock()
+        let submitted = requests
+        let target = session
+        submitted.operations.enter()
+        clientLock.unlock()
         q.async {
-            let result = Result(catching: operation)
-            self.operationLock.lock()
-            self.operationCount -= 1
-            self.operationLock.broadcast()
-            self.operationLock.unlock()
+            let result = Result { try operation(submitted, target) }
+            submitted.operations.leave()
             completion(result)
         }
     }
@@ -1653,10 +1674,10 @@ extension SMB2Manager {
         return client
     }
 
-    private func with(
-        completionHandler: SimpleCompletionHandler, handler: @Sendable @escaping () throws -> Void
-    ) {
-        perform(handler) { result in
+    private static func simpleResult(
+        _ completionHandler: SimpleCompletionHandler
+    ) -> @Sendable (Result<Void, any Error>) -> Void {
+        { result in
             switch result {
             case .success: completionHandler?(nil)
             case let .failure(error): completionHandler?(error)
@@ -1668,23 +1689,21 @@ extension SMB2Manager {
         completionHandler: SimpleCompletionHandler,
         handler: @Sendable @escaping (_ client: SMB2Client) throws -> Void
     ) {
-        with(completionHandler: completionHandler) { [client] in
-            try handler(client.unwrap())
-        }
+        with(completionHandler: Self.simpleResult(completionHandler), handler: handler)
     }
 
     private func with<T>(
         completionHandler: @Sendable @escaping (Result<T, any Error>) -> Void,
         handler: @Sendable @escaping (_ client: SMB2Client) throws -> T
     ) {
-        perform({ [client] in try handler(client.unwrap()) }, completion: completionHandler)
+        perform({ _, target in try handler((target?.client).unwrap()) }, completion: completionHandler)
     }
 
     private func with<T>(
         shareName: String, encrypted: Bool, completionHandler: @Sendable @escaping (Result<T, any Error>) -> Void,
         handler: @Sendable @escaping (_ client: SMB2Client) throws -> T
     ) {
-        perform({
+        perform({ _, _ in
             // The private IPC$ session has no other users. Release its transport
             // locally so a completed RPC never waits for extra teardown replies.
             let client = try self.connect(shareName: shareName, encrypted: encrypted)

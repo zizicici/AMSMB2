@@ -124,10 +124,10 @@ extension SMB2Manager {
      Disconnects from a share.
 
      - Parameters:
-       - gracefully: waits until all queued operations are done before disconnecting from server. Default value is `false`.
-       - completionHandler: closure will be run after enumerating is completed.
+       - gracefully: Wait for operations submitted before this disconnect. Default value is `false`.
+       - completionHandler: Called when the session has disconnected.
 
-     - Important: Disconnecting when an operation is in progress may cause disgraceful termination of operation.
+     A subsequent connection can proceed during cleanup. Earlier pending connects cannot publish a session.
      */
     @available(swift, obsoleted: 1.0)
     @objc(disconnectShareGracefully:completionHandler:)
