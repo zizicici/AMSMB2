@@ -541,8 +541,8 @@ public class SMB2Manager: NSObject, NSSecureCoding, Codable, NSCopying, CustomRe
         with(completionHandler: completionHandler) { client in
             let stat = try client.statWithLinkFallback(path)
             var result = [URLResourceKey: any Sendable]()
-            let (_, fileName) = path.pathComponents
             let fullPath = path.trimmedPath
+            let (_, fileName) = fullPath.pathComponents
             result[.nameKey] = fileName
             result[.pathKey] = stat.isDirectory ? fullPath + "/" : fullPath
             stat.populateResourceValue(&result)

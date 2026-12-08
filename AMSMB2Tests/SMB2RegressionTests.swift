@@ -63,6 +63,12 @@ final class SMB2RegressionTests: XCTestCase {
     }
 
     func testCopyParentComparesServerNamesAsUTF16Components() {
+        for separator in ["/", "\\"] {
+            let leaf = "\u{301}file"
+            let parts = ("parent" + separator + leaf).pathComponents
+            XCTAssertEqual(parts.dirName, "parent")
+            XCTAssertTrue(parts.fileName.utf8.elementsEqual(leaf.utf8))
+        }
         XCTAssertTrue(SMB2CopyDirectory.contains(["Long Source"], ["Long Source", "deep"]))
         XCTAssertFalse(SMB2CopyDirectory.contains(["Long Source"], ["LONG SOURCE", "deep"]))
         XCTAssertFalse(SMB2CopyDirectory.contains(["Long Source"], ["Long Source 2"]))

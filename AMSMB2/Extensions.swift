@@ -317,23 +317,22 @@ extension String {
     
     func appendingPath(_ component: String, isDirectory: Bool = false) -> String {
         var result = self
-        if result.hasSuffix("/") || result.hasSuffix("\\") {
-            result.removeLast()
+        if let last = result.unicodeScalars.last, CharacterSet.pathSeparator.contains(last) {
+            result.unicodeScalars.removeLast()
         }
         result = result + "/" + component.trimmedPath
-        if isDirectory && !result.hasSuffix("/") {
+        if isDirectory && result.unicodeScalars.last != "/" {
             result += "/"
         }
         return result
     }
     
     var pathComponents: (dirName: String, fileName: String) {
-        guard let slashIndex = lastIndex(where: { $0 == "/" || $0 == "\\" }) else {
+        let scalars = unicodeScalars
+        guard let separator = scalars.lastIndex(where: { $0 == "/" || $0 == "\\" }) else {
             return ("", self)
         }
-        let dirName = String(self[startIndex..<slashIndex])
-        let fileName = String(self[index(after: slashIndex)...]).trimmedPath
-        return (dirName, fileName)
+        return (String(scalars[..<separator]), String(scalars[scalars.index(after: separator)...]))
     }
 }
 
