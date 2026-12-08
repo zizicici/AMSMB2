@@ -639,21 +639,24 @@ public class SMB2Manager: NSObject, NSSecureCoding, Codable, NSCopying, CustomRe
                 on: client
             )
             defer { try? file.close() }
-            // The wire field is a full replacement (0 = leave unchanged), so
-            // merge the caller's flags into the file's current word instead
-            // of clobbering flags the dictionary does not mention.
-            var word = SMB2FileHandle.Attributes()
-            if !flagUpdates.isEmpty {
-                word = SMB2FileHandle.Attributes(
-                    rawValue: try file.fstat().smb2_attributes
-                ).subtracting(.normal)
-                for update in flagUpdates {
-                    word.formUnion(update.set)
-                    word.subtract(update.clear)
+            // Serialize the flag read and full-word replacement on this connection.
+            try client.withThreadSafeContext { _ in
+                // The wire field is a full replacement (0 = leave unchanged), so
+                // merge the caller's flags into the file's current word instead
+                // of clobbering flags the dictionary does not mention.
+                var word = SMB2FileHandle.Attributes()
+                if !flagUpdates.isEmpty {
+                    word = SMB2FileHandle.Attributes(
+                        rawValue: try file.fstat().smb2_attributes
+                    ).subtracting(.normal)
+                    for update in flagUpdates {
+                        word.formUnion(update.set)
+                        word.subtract(update.clear)
+                    }
+                    if word.isEmpty { word = .normal }
                 }
-                if word.isEmpty { word = .normal }
+                try file.set(times: times, attributes: word)
             }
-            try file.set(times: times, attributes: word)
             try file.close(requireAcknowledgement: true)
         }
     }
