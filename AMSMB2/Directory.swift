@@ -27,6 +27,12 @@ final class SMB2Directory: Collection {
             createDisposition: .open, createOptions: .directoryFile, on: client
         )
         defer { try? directory.close() }
+        entries = try Self.read(directory, on: client, maxEntries: maxEntries, start: start)
+        try directory.close()
+    }
+
+    static func read(_ directory: SMB2FileHandle, on client: SMB2Client, maxEntries: Int?,
+                     start: TimeInterval = ProcessInfo.processInfo.systemUptime) throws -> [SMB2DirectoryEntry] {
         var entries = [SMB2DirectoryEntry]()
         while try directory.readDirectoryPage(into: &entries, limit: maxEntries ?? Int.max) {
             // Preserve the deadline for the whole listing across page requests.
@@ -35,10 +41,9 @@ final class SMB2Directory: Collection {
                 throw POSIXError(.ETIMEDOUT)
             }
         }
-        try directory.close()
         // opendir historically returned the native prepended list in reverse server order.
         entries.reverse()
-        self.entries = entries
+        return entries
     }
 
     func makeIterator() -> IndexingIterator<[SMB2DirectoryEntry]> {

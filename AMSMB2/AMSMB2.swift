@@ -849,21 +849,7 @@ public class SMB2Manager: NSObject, NSSecureCoding, Codable, NSCopying, CustomRe
      */
     open func removeItem(atPath path: String, completionHandler: SimpleCompletionHandler) {
         with(completionHandler: completionHandler) { client in
-            let stat = try client.statWithoutFollowingLink(path)
-            switch stat.resourceType {
-            case .directory:
-                try self.removeDirectory(client: client, path: path, recursive: true)
-            case .file, .link:
-                try client.unlink(path, type: stat.resourceType)
-            default:
-                // Special files (FIFO, socket, device reparse points) cannot
-                // be deleted through the file interfaces; report it instead
-                // of silently succeeding.
-                throw POSIXError(
-                    .notSupported,
-                    description: "Removing this file type is not supported."
-                )
-            }
+            try SMB2RemovalPlan(path, on: client).remove()
         }
     }
 
@@ -1909,58 +1895,7 @@ extension SMB2Manager {
     private func removeDirectory(client: SMB2Client, path: String, recursive: Bool) throws {
         guard recursive else { return try client.rmdir(path) }
 
-        enum Step {
-            case enter(String)
-            case leave(String, SMB2FileHandle)
-        }
-        var pending: [Step] = [.enter(path)]
-        var entryCount = 0
-        defer {
-            for case let .leave(_, directory) in pending.reversed() {
-                try? directory.close()
-            }
-        }
-
-        while let step = pending.popLast() {
-            switch step {
-            case let .enter(current):
-                try Self.checkRecursiveListingBudget(entries: entryCount, pathUTF16Count: current.utf16.count)
-                // Keep each ancestor open without delete sharing while using paths below it.
-                let directory = try SMB2FileHandle(
-                    path: current, desiredAccess: [.listDirectory, .fileReadAttributes], shareAccess: .read,
-                    createDisposition: .open, createOptions: .openReparsePoint, on: client
-                )
-                pending.append(.leave(current, directory))
-                let stat = try directory.fstat()
-                if stat.resourceType == .link {
-                    pending.removeLast()
-                    try directory.close()
-                    try client.unlink(current, type: .link)
-                    continue
-                }
-                guard stat.isDirectory else { throw POSIXError(.ENOTDIR) }
-                let entries = try SMB2Directory(
-                    current.trimmedPath, on: client, maxEntries: Self.recursiveListingMaxEntries - entryCount
-                )
-                for entry in entries where entry.name != "." && entry.name != ".." {
-                    guard !entry.name.isEmpty, entry.name.rangeOfCharacter(from: .pathSeparator) == nil else {
-                        throw POSIXError(.invalidArgument, description: "Invalid directory entry name.")
-                    }
-                    entryCount += 1
-                    let child = current.appendingPath(entry.name)
-                    if entry.st.isDirectory {
-                        pending.append(.enter(child))
-                    } else if entry.st.resourceType == .link {
-                        try client.unlink(child, type: .link)
-                    } else {
-                        try client.unlink(child)
-                    }
-                }
-            case let .leave(current, directory):
-                try directory.close()
-                try client.rmdir(current)
-            }
-        }
+        try SMB2RemovalPlan(path, on: client, requireDirectory: true).remove()
     }
 
     private func read(

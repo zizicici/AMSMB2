@@ -465,12 +465,12 @@ extension SMB2Client {
             }
         case .link:
             let file = try SMB2FileHandle(
-                path: path, desiredAccess: .delete, shareAccess: [.read, .write, .delete],
+                path: path, desiredAccess: [.delete, .fileReadAttributes], shareAccess: [.read, .write, .delete],
                 createDisposition: .open, createOptions: .openReparsePoint, on: self
             )
             defer { try? file.close() }
-            try file.setInfo(smb2_file_disposition_info(delete_pending: 1), infoClass: .disposition)
-            try file.close(requireAcknowledgement: true)
+            guard try file.fstat().resourceType == .link else { throw POSIXError(.ESTALE) }
+            try file.deleteAndClose()
         default:
             preconditionFailure("Not supported file type.")
         }

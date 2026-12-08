@@ -424,6 +424,48 @@ class SMB2ManagerTests: XCTestCase, @unchecked Sendable {
         } catch {}
     }
 
+    func testRemovalPreservesReplacementAndPreflightsChildren() async throws {
+        let smb = SMB2Manager(url: server, credential: credential)!
+        let peer = SMB2Manager(url: server, credential: credential)!
+        try await smb.connectShare(name: share)
+        try await peer.connectShare(name: share)
+        let root = folderName(postfix: UUID().uuidString)
+        let directory = root + "/child"
+        let file = root + "/payload"
+        try await smb.createDirectory(atPath: root)
+        addTeardownBlock { try? await smb.removeItem(atPath: root) }
+        try await smb.createDirectory(atPath: directory)
+        try await smb.write(data: Data([1]), toPath: file, progress: nil)
+        let client = try XCTUnwrap(smb.client)
+        let guardHandle = try SMB2FileHandle(
+            path: directory, desiredAccess: .delete, shareAccess: [.read, .write, .delete],
+            createDisposition: .open, createOptions: .directoryFile, on: try XCTUnwrap(peer.client)
+        )
+        defer { try? guardHandle.close() }
+        do {
+            try await smb.removeItem(atPath: root)
+            XCTFail("Expected the open child to prevent traversal")
+        } catch {
+            let data = try await smb.contents(atPath: file, progress: nil)
+            XCTAssertEqual(data, Data([1]))
+        }
+        try guardHandle.close()
+
+        let writer = try SMB2FileHandle(
+            path: file, desiredAccess: .write, shareAccess: [.read, .write, .delete],
+            createDisposition: .open, on: try XCTUnwrap(peer.client)
+        )
+        defer { try? writer.close() }
+        try await smb.removeItem(atPath: file)
+        try writer.close()
+
+        let plan = try SMB2RemovalPlan(directory, on: client)
+        try await peer.moveItem(atPath: directory, toPath: root + "/moved")
+        try await peer.createDirectory(atPath: directory)
+        XCTAssertThrowsError(try plan.remove()) { XCTAssertEqual(($0 as NSError).code, Int(ESTALE)) }
+        _ = try await peer.contentsOfDirectory(atPath: directory)
+    }
+
     func testRecursiveRemovalPreservesDirectoryLinkTargets() async throws {
         let smb = SMB2Manager(url: server, credential: credential)!
         let root = folderName(postfix: UUID().uuidString)

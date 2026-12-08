@@ -15,6 +15,26 @@ import Glibc
 @testable import AMSMB2
 
 final class SMB2FileStatTests: XCTestCase {
+    func testRemovalIdentityDetectsAChangedBirthTimeWithAReusedOrMissingFileNumber() {
+        var listed = smb2_stat_64()
+        listed.smb2_type = UInt32(SMB2_TYPE_FILE)
+        listed.smb2_btime = 1_700_000_000
+        listed.smb2_btime_nsec = 123_000_000
+        for inode: UInt64 in [42, 0] {
+            listed.smb2_ino = inode
+            let identity = SMB2RemovalPlan.Identity(listed)
+            XCTAssertEqual(identity.canReopen, inode != 0)
+            var current = listed
+            current.smb2_ino = 42
+            XCTAssertNoThrow(try identity.verify(current))
+            current.smb2_btime_nsec += 1_000
+            XCTAssertThrowsError(try identity.verify(current)) { XCTAssertEqual(($0 as NSError).code, Int(ESTALE)) }
+        }
+        listed.smb2_ino = 42
+        listed.smb2_btime_nsec = 0
+        XCTAssertFalse(SMB2RemovalPlan.Identity(listed).canReopen)
+    }
+
     func testFileInfoPreservesMetadataAndPre1970Timestamps() throws {
         let attributes = UInt32(SMB2_FILE_ATTRIBUTE_ARCHIVE)
         try withStatPeer(replies: [tagReply(), .all(attributes: attributes)]) { file in

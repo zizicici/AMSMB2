@@ -196,6 +196,11 @@ final class SMB2FileHandle: @unchecked Sendable {
         }
     }
 
+    func deleteAndClose() throws {
+        try setInfo(smb2_file_disposition_info(delete_pending: 1), infoClass: .disposition)
+        try close(requireAcknowledgement: true)
+    }
+
     func fstat() throws -> smb2_stat_64 {
         // The C compound is safe since the fork's pending-refcount fix: any
         // reply order completes exactly once, and a late attribute-tag reply
