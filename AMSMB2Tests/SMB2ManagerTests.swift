@@ -367,6 +367,31 @@ class SMB2ManagerTests: XCTestCase, @unchecked Sendable {
         } catch {}
     }
 
+    func testRecursiveRemovalPreservesDirectoryLinkTargets() async throws {
+        let smb = SMB2Manager(url: server, credential: credential)!
+        let root = folderName(postfix: UUID().uuidString)
+        let target = root + "/target"
+        let payload = Data([0x12, 0x34])
+        try await smb.connectShare(name: share, encrypted: encrypted)
+        try await smb.createDirectory(atPath: root)
+        addTeardownBlock { try? await smb.removeDirectory(atPath: root, recursive: true) }
+        try await smb.createDirectory(atPath: root + "/parent")
+
+        try await smb.createDirectory(atPath: target)
+        try await smb.write(data: payload, toPath: target + "/keep", progress: nil)
+        for (name, destination) in [("item", "target"), ("directory", "target"), ("parent/child", "../target")] {
+            try await smb.createSymbolicLink(atPath: root + "/" + name, withDestinationPath: destination)
+        }
+
+        try await smb.removeItem(atPath: root + "/item")
+        try await smb.removeDirectory(atPath: root + "/directory", recursive: true)
+        try await smb.removeItem(atPath: root + "/parent")
+        let contents = try await smb.contents(atPath: target + "/keep")
+        XCTAssertEqual(contents, payload)
+        let remaining = try await smb.contentsOfDirectory(atPath: root)
+        XCTAssertEqual(remaining.compactMap(\.name), ["target"])
+    }
+
     func testDirectoryOperation() async throws {
         let smb = SMB2Manager(url: server, credential: credential)!
         try await smb.connectShare(name: share, encrypted: encrypted)

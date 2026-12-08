@@ -335,10 +335,17 @@ extension SMB2Client {
         do {
             return try stat(path)
         } catch POSIXError.ENOLINK {
-            let file = try SMB2FileHandle(path: path, .readOnly, options: .symlink, on: self)
-            defer { try? file.close() }
-            return try file.fstat()
+            return try statWithoutFollowingLink(path)
         }
+    }
+
+    func statWithoutFollowingLink(_ path: String) throws -> smb2_stat_64 {
+        let file = try SMB2FileHandle(
+            path: path, desiredAccess: .fileReadAttributes, shareAccess: [.read, .write, .delete],
+            createDisposition: .open, createOptions: .openReparsePoint, on: self
+        )
+        defer { try? file.close() }
+        return try file.fstat()
     }
 
     func statvfs(_ path: String) throws -> smb2_statvfs {
@@ -415,7 +422,10 @@ extension SMB2Client {
                 smb2_unlink_async(context, path.trimmedPath, SMB2Client.generic_handler, cbPtr)
             }
         case .link:
-            let file = try SMB2FileHandle(path: path, .readWrite, options: [.symlink], on: self)
+            let file = try SMB2FileHandle(
+                path: path, desiredAccess: .delete, shareAccess: [.read, .write, .delete],
+                createDisposition: .open, createOptions: .openReparsePoint, on: self
+            )
             defer { try? file.close() }
             try file.setInfo(smb2_file_disposition_info(delete_pending: 1), infoClass: .disposition)
         default:
