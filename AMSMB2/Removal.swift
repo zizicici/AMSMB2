@@ -55,7 +55,7 @@ final class SMB2RemovalPlan {
 
         init(_ name: String, parent: String? = nil, stat: smb2_stat_64, on client: SMB2Client) throws {
             guard [.directory, .file, .link].contains(stat.resourceType) else {
-                throw POSIXError(.ENOTSUP)
+                throw POSIXError(.notSupported, description: nil)
             }
             self.name = name
             let listed = Identity(stat)

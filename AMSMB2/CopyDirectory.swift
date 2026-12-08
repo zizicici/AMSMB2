@@ -64,14 +64,14 @@ struct SMB2CopyDirectory {
     /// handle. Keep the checked path components open until the destination CREATE finishes.
     static func createWithVerifiedAncestors(_ destination: String, parentPath: String, parentID: UInt64,
                                             sourceID: UInt64, on client: SMB2Client) throws {
-        guard sourceID != 0, parentID != 0 else { throw POSIXError(.ENOTSUP) }
+        guard sourceID != 0, parentID != 0 else { throw POSIXError(.notSupported, description: nil) }
         var pins: [SMB2FileHandle] = []
         defer { for file in pins.reversed() { try? file.close() } }
         var path = ""
         var previousID: UInt64?
         let components = [""] + parentPath.smbPathComponents.filter { $0 != "." }
         for component in components {
-            guard component != ".." else { throw POSIXError(.ENOTSUP) }
+            guard component != ".." else { throw POSIXError(.notSupported, description: nil) }
             path = path.isEmpty ? component : path.appendingPath(component)
             let file = try SMB2FileHandle(path: path, desiredAccess: [.fileReadAttributes, .listDirectory],
                                           shareAccess: .read, createDisposition: .open,
@@ -79,10 +79,10 @@ struct SMB2CopyDirectory {
             pins.append(file)
             let stat = try file.fstat()
             guard stat.resourceType == .directory, stat.smb2_attributes & UInt32(SMB2_FILE_ATTRIBUTE_REPARSE_POINT) == 0,
-                  stat.smb2_ino != 0 else { throw POSIXError(.ENOTSUP) }
+                  stat.smb2_ino != 0 else { throw POSIXError(.notSupported, description: nil) }
             if stat.smb2_ino == sourceID { throw POSIXError(.EINVAL) }
             if let previousID {
-                guard try parentDirectoryID(of: file) == previousID else { throw POSIXError(.ENOTSUP) }
+                guard try parentDirectoryID(of: file) == previousID else { throw POSIXError(.notSupported, description: nil) }
             }
             previousID = stat.smb2_ino
         }

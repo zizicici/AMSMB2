@@ -998,7 +998,7 @@ class SMB2ManagerTests: XCTestCase, @unchecked Sendable {
         do {
             try SMB2CopyDirectory.createWithVerifiedAncestors(destination, parentPath: parent, parentID: parentID,
                                                              sourceID: sourceID, on: client)
-        } catch POSIXError.ENOTSUP {
+        } catch let error as POSIXError where error.code.rawValue == ENOTSUP {
             XCTAssertThrowsError(try client.stat(destination))
             throw XCTSkip("The server does not expose parent directory IDs.")
         }
