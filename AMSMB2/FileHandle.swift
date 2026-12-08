@@ -81,8 +81,15 @@ final class SMB2FileHandle: @unchecked Sendable {
     private var client: SMB2Client
     private var handle: smb2fh?
 
-    convenience init(forReadingAtPath path: String, on client: SMB2Client) throws {
-        try self.init(path, .readOnly, on: client)
+    convenience init(forReadingAtPath path: String, includingAttributes: Bool = true, on client: SMB2Client) throws {
+        let access: Access = includingAttributes ? [.readData, .fileReadAttributes] : .readData
+        do {
+            try self.init(path: path, desiredAccess: access, shareAccess: [.read, .write],
+                          createDisposition: .open, createOptions: .nonDirectoryFile, on: client)
+        } catch POSIXError.ENOLINK {
+            // The native open can follow a relative link when the server stops on one.
+            try self.init(path, .readOnly, on: client)
+        }
     }
 
     convenience init(forUpdatingAtPath path: String, on client: SMB2Client) throws {

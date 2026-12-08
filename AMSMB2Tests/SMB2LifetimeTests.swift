@@ -16,6 +16,34 @@ import FoundationNetworking
 @testable import AMSMB2
 
 final class SMB2LifetimeTests: XCTestCase {
+    func testOpenAccessMatchesReadListAndTruncateOperations() throws {
+        let (client, peer) = try makeClient()
+        let finished = expectation(description: "checked requested access")
+        DispatchQueue.global().async {
+            defer { _ = close(peer); finished.fulfill() }
+            do {
+                for access in [SMB2_FILE_READ_DATA, SMB2_FILE_READ_DATA | SMB2_FILE_READ_ATTRIBUTES,
+                               SMB2_FILE_LIST_DIRECTORY, SMB2_FILE_WRITE_DATA] {
+                    let request = try receivePacket(peer)
+                    XCTAssertEqual(request.number(at: 12, UInt16.self), UInt16(SMB2_CREATE.rawValue))
+                    XCTAssertEqual(request.number(at: 88, UInt32.self), UInt32(access))
+                    var reply = response(for: request)
+                    reply.put(UInt32(SMB2_STATUS_ACCESS_DENIED), at: 8)
+                    reply.append(contentsOf: [9, 0, 0, 0, 0, 0, 0, 0])
+                    var size = UInt32(reply.count).bigEndian
+                    try sendAll(peer, withUnsafeBytes(of: &size) { Data($0) } + reply)
+                }
+            } catch { XCTFail("Access check peer: \(error)") }
+        }
+        defer { client.destroyContext(); wait(for: [finished], timeout: 5) }
+        for includeAttributes in [false, true] {
+            XCTAssertThrowsError(try SMB2FileHandle(forReadingAtPath: "file", includingAttributes: includeAttributes,
+                                                    on: client)) { XCTAssertEqual(($0 as? POSIXError)?.code, .EACCES) }
+        }
+        XCTAssertThrowsError(try SMB2Directory("folder", on: client)) { XCTAssertEqual(($0 as? POSIXError)?.code, .EACCES) }
+        XCTAssertThrowsError(try client.resize("file", to: 5)) { XCTAssertEqual(($0 as? POSIXError)?.code, .EACCES) }
+    }
+
     func testExpiredDirectoryDeadlineLeavesUnsubmittedRequestAndSessionAlone() throws {
         let (client, peer) = try makeClient()
         defer { client.destroyContext(); _ = close(peer) }
@@ -246,7 +274,9 @@ final class SMB2LifetimeTests: XCTestCase {
             description: "Partial truncate peer finished",
             command: SMB2_CREATE
         ) { client in
-            try client.resize("file", to: 1_024)
+            try client.async_await { context, callback in
+                smb2_truncate_async(context, "file", 1_024, SMB2Client.generic_handler, callback)
+            }
         }
     }
 

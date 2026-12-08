@@ -380,10 +380,19 @@ extension SMB2Client {
         try path.validateCString()
         var st = smb2_stat_64()
         // libsmb2 writes the result while servicing the reply, after submission returns.
-        try withUnsafeMutablePointer(to: &st) { output in
-            try awaitMetadata { context, callback, cbPtr in
-                smb2_stat_async(context, path.trimmedPath, output, callback, cbPtr)
+        do {
+            try withUnsafeMutablePointer(to: &st) { output in
+                try awaitMetadata { context, callback, cbPtr in
+                    smb2_stat_async(context, path.trimmedPath, output, callback, cbPtr)
+                }
             }
+        } catch POSIXError.EACCES {
+            // The native path compound also asks for READ_EA. Both metadata queries
+            // only require READ_ATTRIBUTES, which may be granted on its own.
+            let file = try SMB2FileHandle(path: path, desiredAccess: .fileReadAttributes,
+                                          createDisposition: .open, on: self)
+            defer { try? file.close() }
+            return try file.fstat()
         }
         return st
     }
@@ -509,12 +518,10 @@ extension SMB2Client {
     }
 
     func resize(_ path: String, to newSize: UInt64) throws {
-        try path.validateCString()
-        try async_await { context, cbPtr -> Int32 in
-            smb2_truncate_async(
-                context, path.trimmedPath, newSize, SMB2Client.generic_handler, cbPtr
-            )
-        }
+        let file = try SMB2FileHandle(forWritingAtPath: path, on: self)
+        defer { try? file.close() }
+        try file.resize(to: newSize)
+        try file.close(requireAcknowledgement: true)
     }
 }
 

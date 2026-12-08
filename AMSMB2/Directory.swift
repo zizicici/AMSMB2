@@ -23,7 +23,7 @@ final class SMB2Directory: Collection {
     init(_ path: String, on client: SMB2Client, maxEntries: Int? = nil) throws {
         let start = ProcessInfo.processInfo.systemUptime
         let directory = try SMB2FileHandle(
-            path: path, desiredAccess: [.listDirectory, .fileReadAttributes],
+            path: path, desiredAccess: .listDirectory,
             createDisposition: .open, createOptions: .directoryFile, since: start, on: client
         )
         do {

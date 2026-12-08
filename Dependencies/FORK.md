@@ -112,6 +112,29 @@ read stream).
 
 ## Known limitations (documented, not fixed)
 
+- At pin `6f32b065`, `open_flags_to_create_request` in `lib/libsmb2.c`
+  adds EA and attribute rights to POSIX read/write modes. AMSMB2 requests
+  data rights directly for reads, uploads, appends, truncation and copy,
+  adding `FILE_READ_ATTRIBUTES` when it queries file metadata. When a
+  server returns `STATUS_STOPPED_ON_SYMLINK`, the Swift file handle uses
+  `smb2_open_async_with_oplock_or_lease` to resolve relative links. That
+  retry can fail if the target ACL denies the extra rights. Extend the
+  existing native link-following open to accept an explicit desired-access
+  mask and preserve it across each redirected CREATE. Verify that a
+  direct path and an equivalent relative link both allow a data-only read
+  or write under an ACL that denies EA access.
+- At the same pin, `smb2_getinfo_async` requests `FILE_READ_EA` for
+  both `smb2_stat_async` and `smb2_statvfs_async`. For item attributes
+  and the initial copy lookup, Swift retries an access denial with a
+  `FILE_READ_ATTRIBUTES` handle and the native `smb2_fstat_async`
+  decoder. `attributesOfFileSystem(forPath:)` still relies on the
+  native path compound and can fail when the ACL denies EA access.
+  Choose the CREATE access mask by information class in the existing
+  compound. Verify item attributes and filesystem capacity with
+  `FILE_READ_ATTRIBUTES` granted and `FILE_READ_EA` denied, then remove
+  the Swift stat retry after updating the pin. [SMB2 file queries](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-smb2/d64e0451-64a2-425a-848e-52a7dddab7b9)
+  and [filesystem queries](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-smb2/8608a6b8-1e4d-4b25-84e7-003d9faadc49).
+
 - When `time_t` is 32 bits (including arm64_32 watchOS), remote dates
   after January 2038 can arrive in Swift with the wrong year. In
   `lib/libsmb2.c`, `fstat_cb_1`, `getinfo_cb_2` and `decode_dirents`

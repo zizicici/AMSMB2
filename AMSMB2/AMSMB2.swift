@@ -633,7 +633,7 @@ public class SMB2Manager: NSObject, NSSecureCoding, Codable, NSCopying, CustomRe
             // what makes clearing a readonly/immutable flag possible at all.
             let file = try SMB2FileHandle(
                 path: path,
-                desiredAccess: [.fileReadAttributes, .fileWriteAttributes, .synchronize],
+                desiredAccess: flagUpdates.isEmpty ? .fileWriteAttributes : [.fileReadAttributes, .fileWriteAttributes],
                 shareAccess: [.read, .write],
                 createDisposition: .open,
                 on: client
@@ -1986,7 +1986,7 @@ final class SMB2StreamReadCursor: @unchecked Sendable {
         if let file {
             handle = file
         } else {
-            handle = try SMB2FileHandle(forReadingAtPath: path, on: client)
+            handle = try SMB2FileHandle(forReadingAtPath: path, includingAttributes: false, on: client)
             do {
                 try handle.seek(offset: offset, from: .start)
             } catch {
