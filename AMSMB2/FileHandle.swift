@@ -104,10 +104,7 @@ final class SMB2FileHandle: @unchecked Sendable {
         createOptions: CreateOptions = [], on client: SMB2Client
     ) throws {
         var leaseData = opLock.leaseContext.map { Data($0.regions.joined()) } ?? .init()
-        defer { withExtendedLifetime(leaseData) {} }
-        // Trim before the separator swap: a leading "/" used to become a
-        // leading "\", which Samba's CREATE rejects with INVALID_PARAMETER.
-        let (_, result) = try path.trimmedPath.replacingOccurrences(of: "/", with: "\\").withCString { path in
+        let (_, result) = try path.trimmedPath.withCString { path in
             try client.async_await_pdu(dataHandler: SMB2FileID.init) {
                 context, cbPtr -> UnsafeMutablePointer<smb2_pdu>? in
                 var req = smb2_create_request()
@@ -119,11 +116,11 @@ final class SMB2FileHandle: @unchecked Sendable {
                 req.create_disposition = createDisposition.rawValue
                 req.create_options = createOptions.rawValue
                 req.name = path
-                leaseData.withUnsafeMutableBytes {
+                return leaseData.withUnsafeMutableBytes {
                     req.create_context = $0.count > 0 ? $0.baseAddress?.assumingMemoryBound(to: UInt8.self) : nil
                     req.create_context_length = UInt32($0.count)
+                    return smb2_cmd_create_async(context, &req, SMB2Client.generic_handler, cbPtr)
                 }
-                return smb2_cmd_create_async(context, &req, SMB2Client.generic_handler, cbPtr)
             }
         }
         try self.init(fileDescriptor: result.rawValue, on: client)
@@ -176,13 +173,6 @@ final class SMB2FileHandle: @unchecked Sendable {
         }
         self.client = client
         self.handle = handle
-    }
-
-    deinit {
-        // No network I/O here (close can block up to the timeout on the
-        // releasing thread); the handle stays tracked and is freed by the
-        // client's destroy sweep if it is never closed explicitly.
-        handle = nil
     }
 
     func close() throws {
