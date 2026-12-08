@@ -16,6 +16,57 @@ import FoundationNetworking
 @testable import AMSMB2
 
 final class SMB2LifetimeTests: XCTestCase {
+    func testAppendUsesOneExistingFileHandleForTruncateAndWrite() throws {
+        let (client, peer) = try makeClient()
+        let finished = expectation(description: "append commands completed")
+        DispatchQueue.global().async {
+            defer { _ = close(peer); finished.fulfill() }
+            let fileID = Data((1...16).map(UInt8.init))
+            do {
+                for command in [SMB2_CREATE, SMB2_SET_INFO, SMB2_WRITE, SMB2_FLUSH, SMB2_CLOSE] {
+                    let request = try receivePacket(peer)
+                    let actual = request.number(at: 12, UInt16.self)
+                    XCTAssertEqual(actual, UInt16(command.rawValue))
+                    guard actual == UInt16(command.rawValue) else { return }
+                    XCTAssertEqual(request.number(at: 20, UInt32.self), 0, "expected a standalone command")
+                    var body: Data
+                    switch command {
+                    case SMB2_CREATE:
+                        XCTAssertEqual(request.number(at: 100, UInt32.self), UInt32(SMB2_FILE_OPEN))
+                        body = Data(repeating: 0, count: 88)
+                        body.put(UInt16(89), at: 0)
+                        body.replaceSubrange(64..<80, with: fileID)
+                    case SMB2_SET_INFO:
+                        XCTAssertEqual(request[67], UInt8(SMB2_FILE_END_OF_FILE_INFORMATION))
+                        let dataOffset = Int(request.number(at: 72, UInt16.self))
+                        XCTAssertEqual(request.number(at: dataOffset, UInt64.self), 3)
+                        XCTAssertEqual(request[80..<96], fileID)
+                        body = Data([2, 0])
+                    case SMB2_WRITE:
+                        XCTAssertEqual(request[80..<96], fileID)
+                        XCTAssertEqual(request.number(at: 72, UInt64.self), 3)
+                        body = Data(repeating: 0, count: 16)
+                        body.put(UInt16(17), at: 0)
+                        body.put(UInt32(1), at: 4)
+                    default:
+                        XCTAssertEqual(request[72..<88], fileID)
+                        let size = command == SMB2_FLUSH ? 4 : 60
+                        body = Data(repeating: 0, count: size)
+                        body.put(UInt16(size), at: 0)
+                    }
+                    let reply = response(for: request) + body
+                    var size = UInt32(reply.count).bigEndian
+                    try sendAll(peer, withUnsafeBytes(of: &size) { Data($0) } + reply)
+                }
+            } catch {
+                XCTFail("Append peer: \(error)")
+            }
+        }
+        defer { client.destroyContext(); wait(for: [finished], timeout: 5) }
+        let smb = try XCTUnwrap(SMB2Manager(url: URL(string: "smb://localhost")!, credential: nil))
+        try smb.write(client: client, from: InputStream(data: Data([7])), toPath: "existing", offset: 3, progress: nil)
+    }
+
     func testPartialReadTimeoutAbortsBeforeLateBodyAndClose() throws {
         try checkPartialReadTimeout(absoluteOffset: nil)
     }

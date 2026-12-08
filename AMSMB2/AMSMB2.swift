@@ -2006,26 +2006,29 @@ extension SMB2Manager {
         }
     }
 
-    private func write(
+    func write(
         client: SMB2Client, from stream: InputStream, toPath: String,
         offset: Int64? = nil, overwrite: Bool = false, chunkSize: Int = 0, progress: WriteProgressHandler
     ) throws {
         let file: SMB2FileHandle
-        if let offset {
-            try client.resize(toPath, to: .init(offset))
-            file = try SMB2FileHandle(forOutputAtPath: toPath, on: client)
+        if offset != nil {
+            file = try SMB2FileHandle(forWritingAtPath: toPath, on: client)
         } else if overwrite {
             file = try SMB2FileHandle(forOverwritingOrCreatingAtPath: toPath, on: client)
         } else {
             file = try SMB2FileHandle(forCreatingIfNotExistsAtPath: toPath, on: client)
         }
+        defer { try? file.close() }
+        if let offset {
+            try file.resize(to: UInt64(offset))
+        }
+
         // Cap the segment buffer: a chunk larger than the negotiated write
         // size would be allocated in full per segment while the server only
         // accepts negotiated-size writes anyway.
         let chunkSize = min(chunkSize > 0 ? chunkSize : file.optimizedWriteSize, 16 << 20)
         var totalWritten: UInt64 = 0
 
-        defer { try? file.close() }
         try stream.withOpenStream {
             while true {
                 let segment = try stream.readData(maxLength: chunkSize)

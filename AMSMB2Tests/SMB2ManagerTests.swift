@@ -241,6 +241,24 @@ class SMB2ManagerTests: XCTestCase, @unchecked Sendable {
         XCTAssertGreaterThan(chunks, 1)
     }
     
+    func testAppendTruncatesExtendsAndRequiresAnExistingFile() async throws {
+        let smb = SMB2Manager(url: server, credential: credential)!
+        try await smb.connectShare(name: share, encrypted: encrypted)
+        let path = fileName()
+        addTeardownBlock { try? await smb.removeFile(atPath: path) }
+        do {
+            try await smb.append(data: Data(), toPath: path, offset: 0, progress: nil)
+            XCTFail("append created a missing file")
+        } catch let error as POSIXError {
+            XCTAssertEqual(error.code, .ENOENT)
+        }
+        try await smb.write(data: Data([1, 2, 3, 4]), toPath: path, progress: nil)
+        try await smb.append(data: Data([5]), toPath: path, offset: 2, progress: nil)
+        try await smb.append(data: Data(), toPath: path, offset: 5, progress: nil)
+        let result = try await smb.contents(atPath: path)
+        XCTAssertEqual(result, Data([1, 2, 5, 0, 0]))
+    }
+
     func testFileTruncate() async throws {
         let file = fileName()
         let size: Int = random(min: 0x000401, max: 0x002000)
