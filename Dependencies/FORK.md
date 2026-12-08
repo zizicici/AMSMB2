@@ -135,6 +135,15 @@ read stream).
   the Swift stat retry after updating the pin. [SMB2 file queries](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-smb2/d64e0451-64a2-425a-848e-52a7dddab7b9)
   and [filesystem queries](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-smb2/8608a6b8-1e4d-4b25-84e7-003d9faadc49).
 
+- `moveItem` delegates the CREATE, FileRenameInformation and CLOSE
+  compound to `smb2_rename_async` in `lib/libsmb2.c`. Its source CREATE
+  requests GENERIC_READ and FILE_READ_ATTRIBUTES along with DELETE.
+  Pass SMB2_DELETE as the source access mask to `smb2_new_name_async`.
+  Verify a rename when the caller has delete access on the source and
+  can add the name in the destination directory, but cannot read source
+  data. Retain the existing non-replacement and close-error behavior.
+  The compound reports one status to Swift, so retrying an EACCES there
+  can repeat a rename that succeeded before CLOSE failed.
 - When `time_t` is 32 bits (including arm64_32 watchOS), remote dates
   after January 2038 can arrive in Swift with the wrong year. In
   `lib/libsmb2.c`, `fstat_cb_1`, `getinfo_cb_2` and `decode_dirents`
