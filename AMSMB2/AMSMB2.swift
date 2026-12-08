@@ -293,7 +293,7 @@ public class SMB2Manager: NSObject, NSSecureCoding, Codable, NSCopying, CustomRe
             defer { self.connectLock.unlock() }
             let state = self.clientState
             var client: SMB2Client
-            if let current = state.client, current.isActive, current.share == name,
+            if let current = state.client, current.isActive, current.share?.utf8.elementsEqual(name.utf8) == true,
                 state.encrypted == encrypted
             {
                 client = current
