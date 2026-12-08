@@ -1356,6 +1356,8 @@ final class SMB2ManagerCodingTests: XCTestCase {
     }
 
     func testServerPortIsValidatedAtConstructionAndDecoding() throws {
+        XCTAssertEqual(SMB2Manager.serverAddress(host: "::1", port: 1445), "[::1]:1445")
+        XCTAssertEqual(SMB2Manager.serverAddress(host: "[fe80::1%en0]", port: nil), "[fe80::1%en0]")
         for port in ["1", "445", "65535", "0", "65981", "99999999999999999999"] {
             let url = try XCTUnwrap(URL(string: "smb://server:\(port)/share"))
             let valid = ["1", "445", "65535"].contains(port)

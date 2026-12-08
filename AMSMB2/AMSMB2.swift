@@ -1637,13 +1637,17 @@ extension SMB2Manager {
         client.password = credentials.password
     }
 
+    static func serverAddress(host: String, port: Int?) -> String {
+        // Foundation versions differ on whether the host contains IPv6 brackets.
+        // libsmb2 requires exactly one pair before an optional port.
+        let needsBrackets = host.contains(":") && !(host.hasPrefix("[") && host.hasSuffix("]"))
+        return (needsBrackets ? "[\(host)]" : host) + (port.map { ":\($0)" } ?? "")
+    }
+
     private func connect(shareName: String, encrypted: Bool) throws -> SMB2Client {
         let client = try SMB2Client(timeout: configuredTimeout)
         initClient(client, encrypted: encrypted)
-        // IPv6 literal hosts need their brackets back: url.host strips
-        // them, and libsmb2 splits host:port on the first colon.
-        let host = url.host!.contains(":") ? "[\(url.host!)]" : url.host!
-        let server = host + (url.port.map { ":\($0)" } ?? "")
+        let server = Self.serverAddress(host: url.host!, port: url.port)
         // Pass nil so libsmb2's connect path leaves the credentials set by
         // initClient() untouched. smb2_set_user() — which connect calls for
         // any non-NULL user, including "" — would overwrite the configured
