@@ -1681,8 +1681,8 @@ extension SMB2Manager {
         completionHandler: SimpleCompletionHandler,
         handler: @Sendable @escaping (_ client: SMB2Client) throws -> Void
     ) {
-        with(completionHandler: completionHandler) {
-            try handler(self.client.unwrap())
+        with(completionHandler: completionHandler) { [client] in
+            try handler(client.unwrap())
         }
     }
 
@@ -1690,7 +1690,7 @@ extension SMB2Manager {
         completionHandler: @Sendable @escaping (Result<T, any Error>) -> Void,
         handler: @Sendable @escaping (_ client: SMB2Client) throws -> T
     ) {
-        perform({ try handler(self.client.unwrap()) }, completion: completionHandler)
+        perform({ [client] in try handler(client.unwrap()) }, completion: completionHandler)
     }
 
     private func with<T>(

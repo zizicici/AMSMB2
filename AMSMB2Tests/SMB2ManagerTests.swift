@@ -64,6 +64,31 @@ class SMB2ManagerTests: XCTestCase, @unchecked Sendable {
 
     lazy var encrypted: Bool = ProcessInfo.processInfo.environment["SMB_ENCRYPTED"] == "1"
 
+    func testQueuedRequestStaysBoundToItsOriginalConnection() async throws {
+        let smb = try XCTUnwrap(SMB2Manager(url: server, credential: credential))
+        try await smb.connectShare(name: share, encrypted: encrypted)
+        let disconnected = expectation(description: "original session closed")
+        let reconnected = expectation(description: "new session connected")
+        let finished = expectation(description: "original request finished")
+        smb.q.suspend()
+        smb.disconnectShare { error in
+            XCTAssertNil(error)
+            disconnected.fulfill()
+        }
+        smb.q.async(flags: .barrier) {}
+        smb.connectShare(name: share, encrypted: encrypted) { error in
+            XCTAssertNil(error)
+            reconnected.fulfill()
+        }
+        smb.q.async(flags: .barrier) {}
+        smb.echo { error in
+            XCTAssertEqual((error as? POSIXError)?.code, .ENOTCONN)
+            finished.fulfill()
+        }
+        smb.q.resume()
+        await fulfillment(of: [disconnected, reconnected, finished], timeout: 30)
+    }
+
     func testFailedShareSwitchPreservesConnectedShare() async throws {
         let smb = SMB2Manager(url: server, credential: credential)!
         try await smb.connectShare(name: share, encrypted: encrypted)
