@@ -45,6 +45,7 @@ final class SMB2LifetimeTests: XCTestCase {
                     var body: Data
                     switch command {
                     case SMB2_CREATE:
+                        XCTAssertEqual(request.number(at: 88, UInt32.self), UInt32(SMB2_FILE_WRITE_DATA))
                         XCTAssertEqual(request.number(at: 100, UInt32.self), UInt32(SMB2_FILE_OPEN))
                         body = Data(repeating: 0, count: 88)
                         body.put(UInt16(89), at: 0)

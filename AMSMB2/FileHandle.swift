@@ -90,15 +90,25 @@ final class SMB2FileHandle: @unchecked Sendable {
     }
 
     convenience init(forOverwritingOrCreatingAtPath path: String, on client: SMB2Client) throws {
-        try self.init(path, .writeOnly, options: [.create, .truncate], on: client)
+        try self.init(writing: path, options: [.create, .truncate], on: client)
     }
 
     convenience init(forWritingAtPath path: String, on client: SMB2Client) throws {
-        try self.init(path, .writeOnly, on: client)
+        try self.init(writing: path, options: [], on: client)
     }
     
     convenience init(forCreatingIfNotExistsAtPath path: String, on client: SMB2Client) throws {
-        try self.init(path, .readWrite, options: [.create, .exclusiveCreate], on: client)
+        try self.init(writing: path, options: [.create, .exclusiveCreate], on: client)
+    }
+
+    private convenience init(writing path: String, options: FileDescriptor.OpenOptions, on client: SMB2Client) throws {
+        do {
+            try self.init(path: path, desiredAccess: .writeData, shareAccess: [.read, .write],
+                          createDisposition: .init(options: options), createOptions: .nonDirectoryFile, on: client)
+        } catch POSIXError.ENOLINK {
+            // libsmb2 resolves relative symlinks when the server stops on a path component.
+            try self.init(path, .writeOnly, options: options, on: client)
+        }
     }
 
     convenience init(
@@ -470,7 +480,7 @@ final class SMB2FileHandle: @unchecked Sendable {
         return key
     }
 
-    /// Issues one FSCTL_SRV_COPYCHUNK request. The C side encodes the key and
+    /// Issues one FSCTL_SRV_COPYCHUNK_WRITE request. The C side encodes the key and
     /// chunks into the PDU synchronously, so pointer scopes only wrap the call.
     func copyChunks(_ chunks: [smb2_srv_copychunk], resumeKey: smb2_srv_copychunk_resume_key) throws {
         _ = try withUnsafePointer(to: resumeKey) { keyPtr in
@@ -486,7 +496,7 @@ final class SMB2FileHandle: @unchecked Sendable {
                         return -Int32(POSIXErrorCode.EIO.rawValue)
                     }
                     return smb2_copychunk_async(
-                        context, UInt32(SMB2_FSCTL_SRV_COPYCHUNK), keyPtr, handle,
+                        context, UInt32(SMB2_FSCTL_SRV_COPYCHUNK_WRITE), keyPtr, handle,
                         buffer.baseAddress, UInt32(chunks.count),
                         { smb, status, output, callback in
                             // This typed C API transfers output ownership even on a limit error.
