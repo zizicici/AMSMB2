@@ -24,6 +24,9 @@ import SystemPackage
 /// dispatch queue; dispatch to your own queue (e.g. the main queue) before
 /// touching UI state.
 ///
+/// Local upload and download URLs accept an empty host, `localhost`, the
+/// configured system hostname, or a numeric loopback address.
+///
 /// - Warning: The `Codable` and `NSSecureCoding` conformances serialize the
 ///   password in plaintext. Do not persist encoded managers to disk or logs;
 ///   use the keychain for credential storage.
@@ -1452,8 +1455,8 @@ public class SMB2Manager: NSObject, NSSecureCoding, Codable, NSCopying, CustomRe
         completionHandler: SimpleCompletionHandler
     ) {
         with(completionHandler: completionHandler) { client in
-            try url.path.validateCString()
-            guard try url.checkResourceIsReachable(), url.isFileURL,
+            let url = try url.localFileURLForTransfer()
+            guard try url.checkResourceIsReachable(),
                   let stream = InputStream(url: url)
             else {
                 throw POSIXError(
@@ -1537,8 +1540,8 @@ public class SMB2Manager: NSObject, NSSecureCoding, Codable, NSCopying, CustomRe
         completionHandler: SimpleCompletionHandler
     ) {
         with(completionHandler: completionHandler) { client in
-            try url.path.validateCString()
-            guard url.isFileURL, let stream = OutputStream(url: url, append: false) else {
+            let url = try url.localFileURLForTransfer()
+            guard let stream = OutputStream(url: url, append: false) else {
                 throw POSIXError(
                     .ioError,
                     description:

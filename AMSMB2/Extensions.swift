@@ -9,6 +9,13 @@
 
 import Foundation
 import SMB2
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#elseif canImport(Musl)
+import Musl
+#endif
 #if canImport(System)
 import System
 #else
@@ -300,6 +307,41 @@ extension Data {
 
 extension CharacterSet {
     static let pathSeparator = CharacterSet(charactersIn: "/\\")
+}
+
+extension URL {
+    /// Foundation file streams can ignore a nonlocal authority and open the same path on this machine.
+    func localFileURLForTransfer() throws -> URL {
+        guard isFileURL, var parts = URLComponents(url: self, resolvingAgainstBaseURL: true),
+              parts.user == nil, parts.password == nil, parts.rangeOfPort == nil,
+              !parts.percentEncodedPath.contains("%00") else { throw POSIXError(.EINVAL) }
+        try path.validateCString()
+        guard let encodedHost = parts.percentEncodedHost, !encodedHost.isEmpty else { return self }
+        guard let host = parts.host, Self.isLocalFileHost(host) else { throw POSIXError(.EINVAL) }
+        parts.host = ""
+        return try parts.url.unwrap()
+    }
+
+    private static func isLocalFileHost(_ host: String) -> Bool {
+        guard !host.utf8.contains(0) else { return false }
+        func dnsName(_ value: String) -> String {
+            (value.hasSuffix(".") ? String(value.dropLast()) : value).lowercased()
+        }
+        let name = dnsName(host)
+        if !name.isEmpty, name == "localhost" || name == dnsName(ProcessInfo.processInfo.hostName) { return true }
+        let literal = host.hasPrefix("[") && host.hasSuffix("]") ? String(host.dropFirst().dropLast()) : host
+        var v4 = in_addr()
+        if inet_pton(AF_INET, literal, &v4) == 1 {
+            return UInt32(bigEndian: v4.s_addr) >> 24 == 127
+        }
+        var v6 = in6_addr()
+        guard inet_pton(AF_INET6, literal, &v6) == 1 else { return false }
+        return withUnsafeBytes(of: v6) { bytes in
+            if bytes.prefix(15).allSatisfy({ $0 == 0 }) { return bytes[15] == 1 }
+            return bytes.prefix(10).allSatisfy({ $0 == 0 }) && bytes[10] == 255 &&
+                bytes[11] == 255 && bytes[12] == 127
+        }
+    }
 }
 
 extension String {

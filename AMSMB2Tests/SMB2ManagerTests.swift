@@ -802,6 +802,44 @@ class SMB2ManagerTests: XCTestCase, @unchecked Sendable {
         try await smb.echo()
     }
 
+    func testTransfersRequireLocalFileURLs() async throws {
+        let smb = SMB2Manager(url: server, credential: credential)!
+        try await smb.connectShare(name: share, encrypted: encrypted)
+        let path = UUID().uuidString
+        let local = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + "%00")
+        let localContents = Data([1, 2, 3])
+        let remoteContents = Data([4, 5, 6])
+        try localContents.write(to: local)
+        defer { try? FileManager.default.removeItem(at: local) }
+        try await smb.write(data: remoteContents, toPath: path, progress: nil)
+        addTeardownBlock { try? await smb.removeFile(atPath: path) }
+
+        var parts = try XCTUnwrap(URLComponents(url: local, resolvingAgainstBaseURL: true))
+        for host in ["localhost", "LOCALHOST.", "127.0.0.2", "[::1]", "[::ffff:127.0.0.1]", ProcessInfo.processInfo.hostName] {
+            parts.host = host
+            let accepted = try XCTUnwrap(parts.url).localFileURLForTransfer()
+            XCTAssertEqual(accepted.path, local.path)
+        }
+        parts.host = "example.invalid"
+        let nonlocal = try XCTUnwrap(parts.url)
+        parts.host = ""
+        parts.percentEncodedPath += "%00extra"
+        let nul = try XCTUnwrap(parts.url)
+        for url in [nonlocal, nul] {
+            do {
+                try await smb.uploadItem(at: url, toPath: path, overwrite: true, progress: nil)
+                XCTFail("Expected the upload to reject the file URL")
+            } catch { XCTAssertEqual((error as? POSIXError)?.code, .EINVAL) }
+            do {
+                try await smb.downloadItem(atPath: path, to: url, progress: nil)
+                XCTFail("Expected the download to reject the file URL")
+            } catch { XCTAssertEqual((error as? POSIXError)?.code, .EINVAL) }
+        }
+        XCTAssertEqual(try Data(contentsOf: local), localContents)
+        let preserved = try await smb.contents(atPath: path, progress: nil)
+        XCTAssertEqual(preserved, remoteContents)
+    }
+
     func testUnreadableSourcePreservesUploadDestination() async throws {
         let smb = SMB2Manager(url: server, credential: credential)!
         try await smb.connectShare(name: share, encrypted: encrypted)
