@@ -129,7 +129,7 @@ public class SMB2Manager: NSObject, NSSecureCoding, Codable, NSCopying, CustomRe
        - credential: Username and password.
      */
     public init?(url: URL, domain: String = "", credential: URLCredential?) {
-        guard url.scheme?.lowercased() == "smb", url.host != nil else {
+        guard Self.validServerURL(url) else {
             return nil
         }
         let hostLabel = url.host.map { "_" + $0 } ?? ""
@@ -180,7 +180,7 @@ public class SMB2Manager: NSObject, NSSecureCoding, Codable, NSCopying, CustomRe
             )
             return nil
         }
-        guard url.scheme?.lowercased() == "smb", url.host != nil else {
+        guard Self.validServerURL(url) else {
             aDecoder.failWithError(
                 CocoaError(
                     .coderReadCorrupt,
@@ -234,7 +234,7 @@ public class SMB2Manager: NSObject, NSSecureCoding, Codable, NSCopying, CustomRe
     public required init(from decoder: any Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         let url = try container.decode(URL.self, forKey: .url)
-        guard url.scheme?.lowercased() == "smb", url.host != nil else {
+        guard Self.validServerURL(url) else {
             throw DecodingError.dataCorruptedError(
                 forKey: CodingKeys.url, in: container, debugDescription: "URL is not smb."
             )
@@ -273,6 +273,17 @@ public class SMB2Manager: NSObject, NSSecureCoding, Codable, NSCopying, CustomRe
         new._workstation = _workstation
         new.timeout = timeout
         return new
+    }
+
+    private static func validServerURL(_ url: URL) -> Bool {
+        guard let parts = URLComponents(url: url, resolvingAgainstBaseURL: true),
+              parts.scheme?.lowercased() == "smb", let host = parts.host,
+              !host.isEmpty, !host.utf8.contains(0) else { return false }
+        guard let range = parts.rangeOfPort else { return true }
+        // Foundation can produce nil for an overflowing explicit port. Read the
+        // original digits so it cannot fall back to 445 or wrap in getaddrinfo.
+        guard let string = parts.string, let port = UInt16(string[range]) else { return false }
+        return port != 0
     }
 
     /**

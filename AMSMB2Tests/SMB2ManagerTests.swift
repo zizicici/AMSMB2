@@ -1250,6 +1250,22 @@ extension SMB2ManagerTests {
 /// NSCoding / Codable / NSCopy coverage that does not need a live SMB server,
 /// kept out of SMB2ManagerTests so its server-skip guard does not hide it.
 final class SMB2ManagerCodingTests: XCTestCase {
+    func testServerPortIsValidatedAtConstructionAndDecoding() throws {
+        for port in ["1", "445", "65535", "0", "65981", "99999999999999999999"] {
+            let url = try XCTUnwrap(URL(string: "smb://server:\(port)/share"))
+            let valid = ["1", "445", "65535"].contains(port)
+            XCTAssertEqual(SMB2Manager(url: url, credential: nil) != nil, valid)
+            let json = try JSONSerialization.data(withJSONObject: ["url": url.absoluteString])
+            XCTAssertEqual((try? JSONDecoder().decode(SMB2Manager.self, from: json)) != nil, valid)
+            let archive = NSKeyedArchiver(requiringSecureCoding: true)
+            archive.encode(url, forKey: "url")
+            archive.finishEncoding()
+            let decoder = try NSKeyedUnarchiver(forReadingFrom: archive.encodedData)
+            decoder.decodingFailurePolicy = .setErrorAndReturn
+            XCTAssertEqual(SMB2Manager(coder: decoder) != nil, valid)
+        }
+    }
+
     @available(iOS 11.0, macOS 10.13, tvOS 11.0, *)
     func testNSCodable() {
         let url = URL(string: "smb://192.168.1.1/share")!
