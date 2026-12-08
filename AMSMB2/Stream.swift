@@ -28,14 +28,16 @@ extension Stream {
 }
 
 extension InputStream {
-    func readData(maxLength length: Int) throws -> Data {
-        var buffer = [UInt8](repeating: 0, count: length)
-        let result = read(&buffer, maxLength: buffer.count)
-        if result < 0 {
-            throw streamError ?? POSIXError(.ioError, description: "Unknown stream error.")
-        } else {
-            return Data(buffer.prefix(result))
+    func read(into data: inout Data) throws -> Int {
+        let count = data.withUnsafeMutableBytes { raw in
+            let bytes = raw.bindMemory(to: UInt8.self)
+            guard let address = bytes.baseAddress else { return 0 }
+            return read(address, maxLength: bytes.count)
         }
+        guard count >= 0, count <= data.count else {
+            throw streamError ?? POSIXError(.ioError, description: "Input stream could not complete the read.")
+        }
+        return count
     }
 }
 

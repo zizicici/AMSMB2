@@ -429,13 +429,13 @@ final class SMB2FileHandle: @unchecked Sendable {
         return written
     }
 
-    func write<DataType: DataProtocol>(toAbsoluteOffset offset: UInt64, data: DataType) throws -> Int {
+    func write(toAbsoluteOffset offset: UInt64, data: Data) throws -> Int {
         precondition(
             data.count <= Int32.max, "Data bigger than Int32.max can't be handled by libsmb2."
         )
 
         var written = 0
-        try Data(data).withUnsafeBytes { buffer in
+        try data.withUnsafeBytes { buffer in
             while written < buffer.count {
                 guard offset <= UInt64.max - UInt64(written) else {
                     throw POSIXError(.invalidArgument, description: "Write offset overflows.")

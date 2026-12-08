@@ -1915,7 +1915,8 @@ extension SMB2Manager {
         let chunkSize = min(chunkSize > 0 ? chunkSize : SMB2FileHandle.optimizedWriteSize(on: client), 16 << 20)
         try stream.withOpenStream {
             // File streams can open successfully and only report a source error on their first read.
-            var segment = try stream.readData(maxLength: chunkSize)
+            var buffer = Data(count: chunkSize)
+            var count = try stream.read(into: &buffer)
             let file: SMB2FileHandle
             if offset != nil {
                 file = try SMB2FileHandle(forWritingAtPath: toPath, on: client)
@@ -1928,13 +1929,13 @@ extension SMB2Manager {
             if let offset { try file.resize(to: UInt64(offset)) }
 
             var totalWritten: UInt64 = 0
-            while !segment.isEmpty {
-                let written = try file.write(toAbsoluteOffset: UInt64(offset ?? 0) + totalWritten, data: segment)
+            while count > 0 {
+                let written = try file.write(toAbsoluteOffset: UInt64(offset ?? 0) + totalWritten, data: buffer.prefix(count))
                 totalWritten += UInt64(written)
                 if let shouldContinue = progress?(Int64(totalWritten)), !shouldContinue {
                     break
                 }
-                segment = try stream.readData(maxLength: chunkSize)
+                count = try stream.read(into: &buffer)
             }
             try file.fsync()
             try file.close(requireAcknowledgement: true)
