@@ -24,23 +24,33 @@ final class SMB2Directory: Collection {
         let start = ProcessInfo.processInfo.systemUptime
         let directory = try SMB2FileHandle(
             path: path, desiredAccess: [.listDirectory, .fileReadAttributes],
-            createDisposition: .open, createOptions: .directoryFile, on: client
+            createDisposition: .open, createOptions: .directoryFile, since: start, on: client
         )
-        defer { try? directory.close() }
-        entries = try Self.read(directory, on: client, maxEntries: maxEntries, start: start)
-        try directory.close()
+        do {
+            entries = try Self.read(directory, on: client, maxEntries: maxEntries, start: start)
+            try directory.close(since: start)
+            try client.checkDeadline(since: start)
+        } catch {
+            // A deadline can expire between requests while the session remains
+            // healthy. Release its remote handle without delaying this caller.
+            do {
+                try directory.close(since: start)
+            } catch POSIXError.ETIMEDOUT {
+                DispatchQueue.global().async { try? directory.close() }
+            } catch {
+                // close() tears down the session when a submitted CLOSE fails.
+            }
+            throw error
+        }
     }
 
     static func read(_ directory: SMB2FileHandle, on client: SMB2Client, maxEntries: Int?,
                      start: TimeInterval = ProcessInfo.processInfo.systemUptime) throws -> [SMB2DirectoryEntry] {
         var entries = [SMB2DirectoryEntry]()
-        while try directory.readDirectoryPage(into: &entries, limit: maxEntries ?? Int.max) {
-            // Preserve the deadline for the whole listing across page requests.
-            let timeout = client.timeout
-            if timeout > 0, ProcessInfo.processInfo.systemUptime - start > timeout + 2 {
-                throw POSIXError(.ETIMEDOUT)
-            }
+        while try directory.readDirectoryPage(into: &entries, limit: maxEntries ?? Int.max, since: start) {
+            try client.checkDeadline(since: start)
         }
+        try client.checkDeadline(since: start)
         // opendir historically returned the native prepended list in reverse server order.
         entries.reverse()
         return entries

@@ -109,11 +109,11 @@ final class SMB2FileHandle: @unchecked Sendable {
         fileAttributes: Attributes = [],
         shareAccess: ShareAccess = [.read, .write],
         createDisposition: CreateDisposition,
-        createOptions: CreateOptions = [], on client: SMB2Client
+        createOptions: CreateOptions = [], since start: TimeInterval? = nil, on client: SMB2Client
     ) throws {
         var leaseData = opLock.leaseContext.map { Data($0.regions.joined()) } ?? .init()
         let (_, result) = try path.trimmedPath.withCString { path in
-            try client.async_await_pdu(dataHandler: SMB2FileID.init) {
+            try client.async_await_pdu(since: start, dataHandler: SMB2FileID.init) {
                 context, cbPtr -> UnsafeMutablePointer<smb2_pdu>? in
                 var req = smb2_create_request()
                 req.requested_oplock_level = opLock.lockLevel
@@ -183,9 +183,10 @@ final class SMB2FileHandle: @unchecked Sendable {
         self.handle = handle
     }
 
-    func close(requireAcknowledgement: Bool = false) throws {
+    func close(requireAcknowledgement: Bool = false, since start: TimeInterval? = nil) throws {
         try client.withLockedContext { context in
             guard let handle = self.handle else { return }
+            if let start { try client.checkDeadline(since: start) }
             self.handle = nil
             guard context != nil else {
                 // Teardown already freed this handle, but cannot confirm a remote mutation.
@@ -193,7 +194,7 @@ final class SMB2FileHandle: @unchecked Sendable {
                 return
             }
             do {
-                _ = try client.async_await { context, cbPtr in
+                _ = try client.async_await(since: start) { context, cbPtr in
                     smb2_close_async(context, handle, SMB2Client.generic_handler, cbPtr)
                 }
             } catch {
@@ -448,11 +449,11 @@ final class SMB2FileHandle: @unchecked Sendable {
     
     
     /// Appends one wire page in server order and releases its C entries before the next request.
-    func readDirectoryPage(into entries: inout [SMB2DirectoryEntry], limit: Int) throws -> Bool {
+    func readDirectoryPage(into entries: inout [SMB2DirectoryEntry], limit: Int, since start: TimeInterval) throws -> Bool {
         let remaining = limit - entries.count
         // Even with a tiny remaining budget, leave space for a maximum-length name.
         let byteLimit = UInt32(max(4096, min(remaining, 131_072) * 80))
-        let (status, page) = try client.async_await_pdu(dataHandler: { client, pointer -> [SMB2DirectoryEntry] in
+        let (status, page) = try client.async_await_pdu(since: start, dataHandler: { client, pointer -> [SMB2DirectoryEntry] in
             guard let pointer else { return [] }
             guard remaining > 0 else { throw POSIXError(.EFBIG) }
             return try client.withThreadSafeContext { context in

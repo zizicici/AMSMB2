@@ -534,8 +534,15 @@ extension SMB2Client {
         }
     }
 
-    private func wait_for_reply(_ cb: CBData) throws {
-        let startTime = ProcessInfo.processInfo.systemUptime
+    func checkDeadline(since start: TimeInterval) throws {
+        let interval = timeout
+        if interval > 0, ProcessInfo.processInfo.systemUptime - start >= interval + 2 {
+            throw POSIXError(.ETIMEDOUT)
+        }
+    }
+
+    private func wait_for_reply(_ cb: CBData, since start: TimeInterval?) throws {
+        let startTime = start ?? ProcessInfo.processInfo.systemUptime
         while !cb.isFinished {
             var pfd = pollfd()
             pfd.fd = fileDescriptor.rawValue
@@ -545,7 +552,14 @@ extension SMB2Client {
                 // unrelated on this path, so say what actually happened.
                 throw POSIXError(.socketNotConnected, description: errorString)
             }
-            let pollResult = poll(&pfd, 1, 1000)
+            let seconds = timeout
+            var pollMilliseconds: Int32 = 1000
+            if seconds > 0 {
+                let remaining = seconds + 2 - (ProcessInfo.processInfo.systemUptime - startTime)
+                guard remaining > 0 else { throw POSIXError(.ETIMEDOUT) }
+                pollMilliseconds = Int32(min(1000, (remaining * 1000).rounded(.up)))
+            }
+            let pollResult = poll(&pfd, 1, pollMilliseconds)
             if pollResult < 0 {
                 // The bare `errno` resolves to this client's NT-status
                 // property, which made the EINTR/EAGAIN check compare the
@@ -580,9 +594,7 @@ extension SMB2Client {
                 break
             }
 
-            if interval > 0, ProcessInfo.processInfo.systemUptime - startTime > interval + 2 {
-                throw POSIXError(.timedOut, description: nil)
-            }
+            try checkDeadline(since: startTime)
             if pfd.revents == 0 { continue }
 
             do {
@@ -657,12 +669,13 @@ extension SMB2Client {
     }
 
     @discardableResult
-    func async_await(execute handler: UnsafeContextHandler<Int32>) throws -> Int32 {
-        try async_await(dataHandler: { _, _ in }, execute: handler).result
+    func async_await(since start: TimeInterval? = nil, execute handler: UnsafeContextHandler<Int32>) throws -> Int32 {
+        try async_await(since: start, dataHandler: { _, _ in }, execute: handler).result
     }
 
     @discardableResult
     func async_await<DataType>(
+        since start: TimeInterval? = nil,
         dataHandler: @escaping ContextHandler<DataType>,
         execute handler: UnsafeContextHandler<Int32>
     )
@@ -694,7 +707,7 @@ extension SMB2Client {
             }
 
             do {
-                try wait_for_reply(cb)
+                try wait_for_reply(cb, since: start)
             } catch {
                 abortRequest(cb, pointer: cbPtr)
                 throw error
@@ -726,12 +739,16 @@ extension SMB2Client {
 
     @discardableResult
     func async_await_pdu<DataType>(
+        since start: TimeInterval? = nil,
         dataHandler: @escaping ContextHandler<DataType>,
         execute handler: UnsafeContextHandler<UnsafeMutablePointer<smb2_pdu>?>
     )
         throws -> (status: UInt32, data: DataType)
     {
         try withThreadSafeContext { context -> (UInt32, DataType) in
+            // A directory operation may have spent its entire budget waiting
+            // for this lock. Nothing has been queued on its behalf yet.
+            if let start { try checkDeadline(since: start) }
             smb2_set_timeout(context, Int32(timeout))
             let cb = CBData()
             cb.client = self
@@ -756,7 +773,7 @@ extension SMB2Client {
                 throw error
             }
             do {
-                try wait_for_reply(cb)
+                try wait_for_reply(cb, since: start)
             } catch {
                 abortRequest(cb, pointer: cbPtr)
                 throw error

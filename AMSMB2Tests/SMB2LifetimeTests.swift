@@ -16,6 +16,19 @@ import FoundationNetworking
 @testable import AMSMB2
 
 final class SMB2LifetimeTests: XCTestCase {
+    func testExpiredDirectoryDeadlineLeavesUnsubmittedRequestAndSessionAlone() throws {
+        let (client, peer) = try makeClient()
+        defer { client.destroyContext(); _ = close(peer) }
+        let expired = ProcessInfo.processInfo.systemUptime - 10
+        XCTAssertThrowsError(try SMB2FileHandle(
+            path: "folder", desiredAccess: .listDirectory, createDisposition: .open,
+            createOptions: .directoryFile, since: expired, on: client
+        )) { XCTAssertEqual(($0 as? POSIXError)?.code, .ETIMEDOUT) }
+        XCTAssertTrue(client.isActive)
+        var socket = pollfd(fd: peer, events: Int16(POLLIN), revents: 0)
+        XCTAssertEqual(poll(&socket, 1, 0), 0)
+    }
+
     func testAppendUsesOneExistingFileHandleForTruncateAndWrite() throws {
         let (client, peer) = try makeClient()
         let finished = expectation(description: "append commands completed")
