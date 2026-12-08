@@ -249,8 +249,10 @@ final class SMB2FileHandle: @unchecked Sendable {
                 else { throw POSIXError(.EIO) }
                 // Samba can return a successful response with an empty name for the share root.
                 guard info.file_name_length != 0 else { return nil }
-                guard let name = info.name else { throw POSIXError(.EIO) }
-                return String(cString: name)
+                guard let pointer = info.name,
+                      let name = String(validatingCString: UnsafeRawPointer(pointer).assumingMemoryBound(to: CChar.self)),
+                      name.utf16.count * 2 == info.file_name_length else { throw POSIXError(.EIO) }
+                return name
             }
         }) { context, callback in
             var request = smb2_query_info_request()
