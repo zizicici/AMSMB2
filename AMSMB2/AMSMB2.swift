@@ -1910,19 +1910,19 @@ extension SMB2Manager {
         // apart: returning nil on EOF made the recursive copier stop after
         // the first file while reporting success.
         var cancelled = false
-        var written = 0
+        var written: Int64 = 0
         while true {
             let data = try fileRead.read()
             if data.isEmpty { break }
-            written += try fileWrite.write(data: data)
+            written += Int64(try fileWrite.write(data: data))
             let offset = try fileRead.seek(offset: 0, from: .current)
-            if let progress, progress(Int64(written), offset, size) == nil {
+            if let progress, progress(written, offset, size) == nil {
                 cancelled = true
                 break
             }
         }
         try fileWrite.fsync()
-        return cancelled ? nil : Int64(written)
+        return cancelled ? nil : written
     }
 
     private func removeDirectory(client: SMB2Client, path: String, recursive: Bool) throws {
@@ -1995,6 +1995,7 @@ extension SMB2Manager {
         let size = min(length, filesize - range.lowerBound)
 
         try stream.withOpenStream {
+            guard size > 0 else { return }
             var shouldContinue = true
             var sent: Int64 = 0
             try file.seek(offset: range.lowerBound, from: .start)

@@ -259,6 +259,16 @@ class SMB2ManagerTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(result, Data([1, 2, 5, 0, 0]))
     }
 
+    func testRangeFarBeyondEOFReturnsEmptyData() async throws {
+        let smb = SMB2Manager(url: server, credential: credential)!
+        try await smb.connectShare(name: share, encrypted: encrypted)
+        let path = fileName()
+        try await smb.write(data: Data([7]), toPath: path, progress: nil)
+        addTeardownBlock { try? await smb.removeFile(atPath: path) }
+        let result: Data = try await smb.contents(atPath: path, range: (Int64.max - 1)..<Int64.max)
+        XCTAssertTrue(result.isEmpty)
+    }
+
     func testFileTruncate() async throws {
         let file = fileName()
         let size: Int = random(min: 0x000401, max: 0x002000)
