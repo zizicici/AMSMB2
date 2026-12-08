@@ -326,16 +326,21 @@ extension SMB2Client {
 extension SMB2Client {
     func stat(_ path: String) throws -> smb2_stat_64 {
         var st = smb2_stat_64()
-        try async_await { context, cbPtr -> Int32 in
-            smb2_stat_async(context, path.trimmedPath, &st, SMB2Client.generic_handler, cbPtr)
+        // libsmb2 writes the result while servicing the reply, after submission returns.
+        _ = try withUnsafeMutablePointer(to: &st) { output in
+            try async_await { context, cbPtr -> Int32 in
+                smb2_stat_async(context, path.trimmedPath, output, SMB2Client.generic_handler, cbPtr)
+            }
         }
         return st
     }
 
     func statvfs(_ path: String) throws -> smb2_statvfs {
         var st = smb2_statvfs()
-        try async_await { context, cbPtr -> Int32 in
-            smb2_statvfs_async(context, path.trimmedPath, &st, SMB2Client.generic_handler, cbPtr)
+        _ = try withUnsafeMutablePointer(to: &st) { output in
+            try async_await { context, cbPtr -> Int32 in
+                smb2_statvfs_async(context, path.trimmedPath, output, SMB2Client.generic_handler, cbPtr)
+            }
         }
         return st
     }
