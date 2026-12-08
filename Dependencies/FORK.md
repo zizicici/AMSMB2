@@ -154,18 +154,14 @@ read stream).
   missing from both implementations and is fixed on the pin line —
   OpenSSL-verified across the boundary; the rest of the domain above
   is still open.)
-- Task cancellation is not propagated into in-flight SMB2 commands
-  (no `withTaskCancellationHandler` anywhere): a cancelled task's
-  command still runs to completion or timeout, and with `timeout = 0`
-  a stalled operation parks its continuation, a GCD thread and the
-  open handle forever — including graceful `disconnectShare`. The
-  default 60 s timeout bounds the damage everywhere else.
-- Every operation holds the per-client recursive lock across its whole
-  blocking poll wait, so concurrent operations on one connection occupy
-  one GCD thread each (no cancellation, no priority inheritance; the
-  Swift cooperative pool is never blocked). `connect(shareName:)`
-  also publishes the client before the connect completes, so racing
-  operations fail ENOTCONN during that window.
+- Cancelling an async upload wakes a reader waiting for its input sequence
+  and cancels the producer. An SMB command already in flight continues until
+  completion or its network timeout. With `timeout = 0`, a stalled network
+  command can therefore also hold up a graceful disconnect indefinitely.
+- Each SMB exchange holds the per-client recursive lock across its blocking
+  poll. Concurrent operations on one connection can occupy multiple GCD
+  threads while waiting for that lock. A share switch publishes the new
+  client after a successful connect and echo.
 - `monitorItem` on a symlink fails (its `.link` arm is dead, no
   open-as-reparse fallback); Codable defaults a missing `user` to ""
   where NSSecureCoding defaults to "guest"; `uploadItem` surfaces a

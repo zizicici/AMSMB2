@@ -149,10 +149,15 @@ final class SMB2RegressionTests: XCTestCase {
         // A single element larger than the prefetch high-water mark must not
         // deadlock the stream waiting for space that can never free up.
         let oversized = 5 << 20
-        let base = AsyncStream<Data> { continuation in
-            continuation.yield(Data(repeating: 0x41, count: oversized))
-            continuation.finish()
-        }
+        let first = ManagedAtomic(true)
+        let nextPull = DispatchSemaphore(value: 0)
+        let base = AsyncStream<Data>(unfolding: {
+            if first.exchange(false, ordering: .relaxed) {
+                return Data(repeating: 0x41, count: oversized)
+            }
+            nextPull.signal()
+            return nil
+        })
         let stream = AsyncInputStream(stream: base)
         stream.open()
         let finished = expectation(description: "oversized chunk fully read")
@@ -161,8 +166,12 @@ final class SMB2RegressionTests: XCTestCase {
                 stream.close() // stop the prefetch task on failure paths too
                 finished.fulfill()
             }
-            var total = 0
             var buffer = [UInt8](repeating: 0, count: 64 * 1024)
+            let initial = stream.read(&buffer, maxLength: 1)
+            XCTAssertEqual(initial, 1)
+            XCTAssertEqual(nextPull.wait(timeout: .now() + 0.15), .timedOut,
+                           "Do not pull another element while the oversized allocation is resident")
+            var total = initial
             while true {
                 let count = stream.read(&buffer, maxLength: buffer.count)
                 if count <= 0 {

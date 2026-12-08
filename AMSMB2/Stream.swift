@@ -93,14 +93,9 @@ extension AsyncThrowingStream where Element == Data, Failure == any Error {
 /// cannot grow an AsyncInputStream's buffer without bound.
 private let asyncInputStreamHighWaterMark = 4 << 20
 
-/// Erases a non-Sendable iterator for the one task that consumes it.
-private struct SendableEraser: @unchecked Sendable {
-    let value: Any
-    init(_ value: Any) { self.value = value }
-}
-
 public class AsyncInputStream<Seq>: InputStream, @unchecked Sendable where Seq: AsyncSequence, Seq.Element: DataProtocol, Seq: SendableMetatype, Seq.Element: SendableMetatype, Seq.AsyncIterator: SendableMetatype {
-    private let iterator: Seq.AsyncIterator
+    private var makeIterator: (@Sendable () -> Seq.AsyncIterator)?
+    private let spaceAvailable = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
     private var producer: Task<Void, Never>?
     private let condition = NSCondition()
 
@@ -118,8 +113,8 @@ public class AsyncInputStream<Seq>: InputStream, @unchecked Sendable where Seq: 
     /// cannot grow the buffer without bound.
     private var highWaterMark: Int { asyncInputStreamHighWaterMark }
 
-    init(stream: Seq) {
-        self.iterator = stream.makeAsyncIterator()
+    init(stream: Seq) where Seq: Sendable {
+        makeIterator = { stream.makeAsyncIterator() }
         super.init(data: Data())
     }
 
@@ -141,9 +136,10 @@ public class AsyncInputStream<Seq>: InputStream, @unchecked Sendable where Seq: 
 
     override public func open() {
         condition.lock()
-        if status == .notOpen {
+        if status == .notOpen, let makeIterator {
+            self.makeIterator = nil
             status = .open
-            producer = prefetchData()
+            producer = prefetchData(makeIterator)
         }
         condition.unlock()
     }
@@ -161,10 +157,12 @@ public class AsyncInputStream<Seq>: InputStream, @unchecked Sendable where Seq: 
         if let error { theError = error }
         status = .closed
         let task = producer
+        makeIterator = nil
         producer = nil
         condition.broadcast()
         condition.unlock()
         // Cancellation can synchronously invoke an upstream termination handler.
+        spaceAvailable.continuation.finish()
         task?.cancel()
     }
 
@@ -206,6 +204,7 @@ public class AsyncInputStream<Seq>: InputStream, @unchecked Sendable where Seq: 
                         }
                     }
                 }
+                spaceAvailable.continuation.yield(())
                 return count
             }
 
@@ -233,7 +232,7 @@ public class AsyncInputStream<Seq>: InputStream, @unchecked Sendable where Seq: 
 
     // Synchronous helpers so NSCondition stays out of async contexts.
 
-    private func prefetchHasSpace(for count: Int) -> Bool {
+    private func prefetchHasSpace(for count: Int?) -> Bool {
         condition.lock()
         defer { condition.unlock() }
         let buffered = buffer.count - bufferOffset
@@ -241,7 +240,11 @@ public class AsyncInputStream<Seq>: InputStream, @unchecked Sendable where Seq: 
         // element larger than the mark would otherwise wait for space that
         // can never free up (the consumer cannot drain what was never
         // buffered) and deadlock the stream.
-        return buffered == 0 || buffered + count <= highWaterMark
+        if buffered == 0 { return true }
+        // A partially consumed oversized allocation stays resident until drained.
+        guard buffer.count <= highWaterMark else { return false }
+        if let count { return count <= highWaterMark - buffered }
+        return buffered < highWaterMark
     }
 
     /// Appends a chunk, waking a blocked reader. Returns false when the
@@ -257,7 +260,7 @@ public class AsyncInputStream<Seq>: InputStream, @unchecked Sendable where Seq: 
             buffer.removeFirst(bufferOffset)
             bufferOffset = 0
         }
-        buffer.append(chunk)
+        if buffer.isEmpty { buffer = chunk } else { buffer.append(chunk) }
         condition.broadcast()
         return true
     }
@@ -272,19 +275,24 @@ public class AsyncInputStream<Seq>: InputStream, @unchecked Sendable where Seq: 
         condition.broadcast()
     }
 
-    private func prefetchData() -> Task<Void, Never> {
+    private func prefetchData(_ makeIterator: @escaping @Sendable () -> Seq.AsyncIterator) -> Task<Void, Never> {
         // [weak self]: a producer parked in next() forever must not pin the
         // stream (and its residual buffer) after the consumer went away.
         // self is re-resolved per block, so the strong reference only spans
         // the chunk handoff, never the await.
-        let capturedIterator = SendableEraser(iterator)
+        let space = spaceAvailable.stream
         return Task { @Sendable [weak self] in
-            var iterator = capturedIterator.value as! Seq.AsyncIterator
+            var iterator = makeIterator()
+            var wake = space.makeAsyncIterator()
             do {
-                while !Task.isCancelled, let data = try await iterator.next() {
+                while !Task.isCancelled {
+                    while self?.prefetchHasSpace(for: nil) == false {
+                        guard await wake.next() != nil else { return }
+                    }
+                    guard !Task.isCancelled, let data = try await iterator.next() else { break }
                     let chunk = Data(data)
                     while self?.prefetchHasSpace(for: chunk.count) == false {
-                        try await Task.sleep(nanoseconds: 20_000_000)
+                        guard await wake.next() != nil else { return }
                     }
                     guard self?.prefetchAppend(chunk) == true else { return }
                 }

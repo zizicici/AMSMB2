@@ -1229,12 +1229,12 @@ public class SMB2Manager: NSObject, NSSecureCoding, Codable, NSCopying, CustomRe
 
      - Important: Stream will be closed eventually if is not already opened when passed.
 
-     - Note: The library applies backpressure itself (at most ~4 MiB is buffered ahead of the
-         network, plus any single element larger than that — the buffer always admits one
-         oversized element rather than deadlock), but an `AsyncThrowingStream` built with the
-         default unbounded buffering policy defeats it — `yield` never waits, so a fast producer
-         accumulates unbounded memory in the stream itself. Pass a bounded `bufferingPolicy`
-         (or produce via `unfolding`) when the producer can outrun the network.
+     - Note: The upload buffer uses a 4 MiB high-water mark for unread data. The uploader may also
+         hold one element it has already pulled while waiting for room. An element larger
+         than 4 MiB enters the buffer only when it is empty. The uploader drains that
+         element completely before pulling another. An upstream `AsyncThrowingStream`
+         with unbounded buffering can still accumulate data independently. Use
+         `AsyncThrowingStream(unfolding:)` to produce each element on demand.
 
      - Parameters:
        - stream: input stream that provides data to be written to file.
@@ -1275,12 +1275,12 @@ public class SMB2Manager: NSObject, NSSecureCoding, Codable, NSCopying, CustomRe
 
      - Important: Stream will be closed eventually if is not already opened when passed.
 
-     - Note: The library applies backpressure itself (at most ~4 MiB is buffered ahead of the
-         network, plus any single element larger than that — the buffer always admits one
-         oversized element rather than deadlock), but an `AsyncThrowingStream` built with the
-         default unbounded buffering policy defeats it — `yield` never waits, so a fast producer
-         accumulates unbounded memory in the stream itself. Pass a bounded `bufferingPolicy`
-         (or produce via `unfolding`) when the producer can outrun the network.
+     - Note: The upload buffer uses a 4 MiB high-water mark for unread data. The uploader may also
+         hold one element it has already pulled while waiting for room. An element larger
+         than 4 MiB enters the buffer only when it is empty. The uploader drains that
+         element completely before pulling another. An upstream `AsyncThrowingStream`
+         with unbounded buffering can still accumulate data independently. Use
+         `AsyncThrowingStream(unfolding:)` to produce each element on demand.
 
      - Parameters:
        - stream: input stream that provides data to be written to file.
