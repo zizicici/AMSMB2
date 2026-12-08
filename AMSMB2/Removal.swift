@@ -7,6 +7,12 @@ final class SMB2RemovalPlan {
     private final class Pin {
         let handle: SMB2FileHandle
         init(_ handle: SMB2FileHandle) { self.handle = handle }
+        convenience init(metadataAt path: String, on client: SMB2Client) throws {
+            try self.init(SMB2FileHandle(
+                path: path, desiredAccess: .fileReadAttributes, shareAccess: [.read, .write, .delete],
+                createDisposition: .open, createOptions: .openReparsePoint, on: client
+            ))
+        }
         deinit { try? handle.close() }
     }
 
@@ -48,29 +54,82 @@ final class SMB2RemovalPlan {
     }
 
     private struct Item {
+        private enum Hold {
+            case original(Pin)
+            case metadata(Pin)
+        }
+
         let name: String
         let identity: Identity
         var type: smb2_stat_64.ResourceType { identity.type }
-        let pin: Pin?
+        private let hold: Hold?
 
-        init(_ name: String, parent: String? = nil, stat: smb2_stat_64, on client: SMB2Client) throws {
+        var originalHandle: SMB2FileHandle? {
+            if case let .original(pin) = hold { return pin.handle }
+            return nil
+        }
+
+        init(root path: String, on client: SMB2Client) throws {
+            // Without a file number a second lookup cannot establish identity.
+            // Acquire a usable deletion handle on the first successful OPEN.
+            let file: SMB2FileHandle
+            var directoryError: POSIXError?
+            do {
+                file = try SMB2FileHandle(
+                    path: path, desiredAccess: [.listDirectory, .fileReadAttributes, .delete], shareAccess: .read,
+                    createDisposition: .open, createOptions: [.directoryFile, .openReparsePoint], on: client
+                )
+            } catch let error as POSIXError where [.ENOTDIR, .EACCES, .EPERM, .ETXTBSY].contains(error.code) {
+                directoryError = error
+                // The directory probe asks for LIST_DIRECTORY and denies delete
+                // sharing. A leaf (including a directory reparse point) needs neither.
+                file = try SMB2FileHandle(
+                    path: path, desiredAccess: [.fileReadAttributes, .delete], shareAccess: [.read, .write, .delete],
+                    createDisposition: .open, createOptions: .openReparsePoint, on: client
+                )
+            }
+            let owner = Pin(file)
+            let stat = try file.fstat()
+            if stat.resourceType == .directory, let directoryError { throw directoryError }
+            guard [.directory, .file, .link].contains(stat.resourceType) else {
+                throw POSIXError(.notSupported, description: nil)
+            }
+            name = path
+            identity = Identity(stat)
+            hold = .original(owner)
+        }
+
+        init(_ name: String, parent: String, stat: smb2_stat_64, on client: SMB2Client) throws {
             guard [.directory, .file, .link].contains(stat.resourceType) else {
                 throw POSIXError(.notSupported, description: nil)
             }
             self.name = name
             let listed = Identity(stat)
-            // The root's metadata handle keeps its nonzero inode occupied until replay.
-            if listed.canReopen || (parent == nil && listed.inode != 0) {
+            if listed.canReopen {
                 identity = listed
-                pin = nil
+                hold = nil
             } else {
-                let path = parent?.appendingPath(name) ?? name
-                let file = try Self.open(path, type: listed.type, deleting: true, pinName: true, on: client)
-                let owner = Pin(file)
-                let current = try file.fstat()
+                let path = parent.appendingPath(name)
+                let owner = try listed.inode == 0
+                    ? Pin(Self.open(path, type: listed.type, deleting: true, pinName: true, on: client))
+                    : Pin(metadataAt: path, on: client)
+                let current = try owner.handle.fstat()
                 try listed.verify(current)
                 identity = Identity(current)
-                pin = identity.canReopen ? nil : owner
+                if identity.canReopen {
+                    hold = nil
+                } else if identity.inode == 0 {
+                    hold = .original(owner)
+                } else if listed.inode == 0 {
+                    // fstat supplied an inode. A metadata handle keeps it occupied
+                    // without preventing DELETE opens through another hard link.
+                    let anchor = try Pin(metadataAt: path, on: client)
+                    try identity.verify(anchor.handle.fstat())
+                    try owner.handle.close()
+                    hold = .metadata(anchor)
+                } else {
+                    hold = .metadata(owner)
+                }
             }
         }
 
@@ -93,10 +152,11 @@ final class SMB2RemovalPlan {
         }
 
         func open(at path: String, on client: SMB2Client, deleting: Bool) throws -> SMB2FileHandle {
-            if let pin { return pin.handle }
+            if let originalHandle { return originalHandle }
             let file = try Self.open(path, type: type, deleting: deleting, pinName: false, on: client)
             do {
                 try identity.verify(file.fstat())
+                if deleting, case let .metadata(anchor) = hold { try anchor.handle.close() }
                 return file
             } catch {
                 try? file.close()
@@ -111,15 +171,11 @@ final class SMB2RemovalPlan {
     }
 
     private let client: SMB2Client
-    private var traversal: (root: Pin, steps: [Step])?
+    private var steps: [Step]?
 
     init(_ path: String, on client: SMB2Client, requireDirectory: Bool = false) throws {
         self.client = client
-        let anchor = Pin(try SMB2FileHandle(
-            path: path, desiredAccess: .fileReadAttributes, shareAccess: [.read, .write, .delete],
-            createDisposition: .open, createOptions: .openReparsePoint, on: client
-        ))
-        let root = try Item(path, stat: anchor.handle.fstat(), on: client)
+        let root = try Item(root: path, on: client)
         if requireDirectory, root.type == .file { throw POSIXError(.ENOTDIR) }
         var pending: [Step] = [.visit(root)]
         var plan = [Step]()
@@ -134,7 +190,7 @@ final class SMB2RemovalPlan {
                 let path = ancestors.last?.path.appendingPath(item.name) ?? item.name
                 try SMB2Manager.checkRecursiveListingBudget(entries: count, pathUTF16Count: path.utf16.count)
                 let directory = try item.open(at: path, on: client, deleting: false)
-                ancestors.append((path, item.pin == nil ? directory : nil))
+                ancestors.append((path, item.originalHandle == nil ? directory : nil))
                 pending.append(.leave)
                 let children = try SMB2Directory.read(directory, on: client, maxEntries: SMB2Manager.recursiveListingMaxEntries - count)
                 for child in children.reversed() where child.name != "." && child.name != ".." {
@@ -148,30 +204,20 @@ final class SMB2RemovalPlan {
                 try ancestors.removeLast().handle?.close()
             }
         }
-        traversal = (anchor, plan)
+        steps = plan
     }
 
     func remove() throws {
         // Consume the plan so its root and any unvisited pins close on every exit.
-        guard let traversal else { throw POSIXError(.EBADF) }
-        self.traversal = nil
+        guard let steps else { throw POSIXError(.EBADF) }
+        self.steps = nil
         var ancestors = [(path: String, handle: SMB2FileHandle)]()
         defer { for ancestor in ancestors.reversed() { try? ancestor.handle.close() } }
-        for step in traversal.steps {
+        for step in steps {
             switch step {
             case let .visit(item):
                 let path = ancestors.last?.path.appendingPath(item.name) ?? item.name
                 let file = try item.open(at: path, on: client, deleting: true)
-                if ancestors.isEmpty {
-                    // The verified replay handle now owns the root. Release the
-                    // metadata handle before marking the object for deletion.
-                    do {
-                        try traversal.root.handle.close()
-                    } catch {
-                        try? file.close()
-                        throw error
-                    }
-                }
                 if item.type == .directory {
                     ancestors.append((path, file))
                 } else {

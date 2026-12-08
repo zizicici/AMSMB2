@@ -496,16 +496,39 @@ class SMB2ManagerTests: XCTestCase, @unchecked Sendable {
         }
         try guardHandle.close()
 
+        try await smb.setAttributes(
+            attributes: [.creationDateKey: Date(timeIntervalSince1970: 1_700_000_000)], ofItemAtPath: file
+        )
         let writer = try SMB2FileHandle(
-            path: file, desiredAccess: .write, shareAccess: [.read, .write, .delete],
+            path: file, desiredAccess: [.write, .delete], shareAccess: [.read, .write, .delete],
             createDisposition: .open, on: try XCTUnwrap(peer.client)
         )
         defer { try? writer.close() }
+        _ = try SMB2RemovalPlan(root, on: client)
         try await smb.removeItem(atPath: file)
         try writer.close()
 
-        let plan = try SMB2RemovalPlan(directory, on: client)
-        try await peer.moveItem(atPath: directory, toPath: root + "/moved")
+        try await smb.setAttributes(
+            attributes: [.creationDateKey: Date(timeIntervalSince1970: 1_700_000_000.125)], ofItemAtPath: directory
+        )
+        let plan = try SMB2RemovalPlan(root, on: client)
+        let renamedRoot = root + "-moved"
+        addTeardownBlock { try? await smb.removeItem(atPath: renamedRoot) }
+        do {
+            try await peer.moveItem(atPath: root, toPath: renamedRoot)
+            XCTFail("The plan must keep its root directory in place")
+        } catch {}
+        do {
+            try await peer.moveItem(atPath: directory, toPath: root + "/moved")
+        } catch POSIXError.ETXTBSY {
+            // Some servers also protect descendants while the root is open.
+            XCTAssertEqual(try client.statWithoutFollowingLink(directory).resourceType, .directory)
+            try plan.remove()
+            XCTAssertThrowsError(try client.statWithoutFollowingLink(root)) {
+                XCTAssertEqual(($0 as NSError).code, Int(ENOENT))
+            }
+            return
+        }
         try await peer.createDirectory(atPath: directory)
         XCTAssertThrowsError(try plan.remove()) { XCTAssertEqual(($0 as NSError).code, Int(ESTALE)) }
         _ = try await peer.contentsOfDirectory(atPath: directory)
