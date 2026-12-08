@@ -158,12 +158,7 @@ read stream).
   Swift cooperative pool is never blocked). `connect(shareName:)`
   also publishes the client before the connect completes, so racing
   operations fail ENOTCONN during that window.
-- Latent, unreachable-from-the-library seams, kept as notes:
-  `async_await_pdu` still queues through the void `smb2_queue_pdu`
-  rather than the new `smb2_queue_pdu_checked`, so a synchronously
-  rejected PDU surfaces only via the timeout backstop (the C layer now
-  propagates rejection; switching the Swift call site is future work);
-  `monitorItem` on a symlink fails (its `.link` arm is dead, no
+- `monitorItem` on a symlink fails (its `.link` arm is dead, no
   open-as-reparse fallback); Codable defaults a missing `user` to ""
   where NSSecureCoding defaults to "guest"; `uploadItem` surfaces a
   CocoaError (not the documented POSIX one) for unreachable sources

@@ -689,15 +689,15 @@ extension SMB2Client {
                 }
             }
 
-            let pdu: UnsafeMutablePointer<smb2_pdu>
             do {
-                pdu = try handler(context, cbPtr).unwrap()
+                let pdu = try handler(context, cbPtr).unwrap()
+                let result = smb2_queue_pdu_checked(context, pdu)
+                try POSIXError.throwIfError(result, description: errorString)
             } catch {
                 // Nothing was queued on our behalf; keep the connection.
                 cancelRequest(cb, pointer: cbPtr)
                 throw error
             }
-            smb2_queue_pdu(context, pdu)
             do {
                 try wait_for_reply(cb)
             } catch {
