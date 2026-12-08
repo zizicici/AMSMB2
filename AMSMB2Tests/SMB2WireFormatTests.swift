@@ -103,7 +103,7 @@ final class SMB2WireFormatTests: XCTestCase {
         XCTAssertEqual((...Int64.max).int64Range, 0..<Int64.max)
         XCTAssertEqual((0...UInt64.max).int64Range, 0..<Int64.max)
         XCTAssertEqual((...UInt64.max).int64Range, 0..<Int64.max)
-        XCTAssertEqual((Int64.max...Int64.max).int64Range.lowerBound, Int64.max)
+        XCTAssertEqual((Int64.max...Int64.max).int64Range?.lowerBound, Int64.max)
         XCTAssertEqual((10...20).int64Range, 10..<21)
         XCTAssertEqual((..<10).int64Range, 0..<10)
         XCTAssertEqual((5..<Int32.max).int64Range, 5..<Int64(Int32.max))
@@ -124,6 +124,14 @@ final class SMB2WireFormatTests: XCTestCase {
         XCTAssertEqual((..<(Int64(-5))).int64Range, 0..<0)
         XCTAssertEqual((...(Int64(-5))).int64Range, 0..<0)
         XCTAssertEqual((Int64(-8)...Int64(-5)).int64Range, 0..<0)
+    }
+
+    func testCustomRangeDoesNotExpandToWholeFile() {
+        struct Slice: RangeExpression {
+            func contains(_ element: Int) -> Bool { (1..<3).contains(element) }
+            func relative<C: Collection>(to collection: C) -> Range<Int> where C.Index == Int { 1..<3 }
+        }
+        XCTAssertNil(Slice().int64Range)
     }
 
     // MARK: timeout normalization

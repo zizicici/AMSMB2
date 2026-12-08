@@ -169,7 +169,7 @@ extension Array where Element == SMB2Share {
 }
 
 extension RangeExpression where Bound: FixedWidthInteger {
-    var int64Range: Range<Int64> {
+    var int64Range: Range<Int64>? {
         // Handled per shape: relative(to:) on a collection that excludes
         // Bound.max traps for closed upper bounds at .max (the successor of
         // .max does not exist), and callers legitimately pass 0...Int64.max
@@ -203,8 +203,7 @@ extension RangeExpression where Bound: FixedWidthInteger {
                 ? Int64.max
                 : Int64(clamping: range.upperBound) + 1
         default:
-            lower = 0
-            upper = Int64.max
+            return nil
         }
         // Both bounds are non-negative by now (negative uppers clamp to an
         // empty range instead of passing a negative bound to seek).

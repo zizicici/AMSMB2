@@ -940,7 +940,7 @@ public class SMB2Manager: NSObject, NSSecureCoding, Codable, NSCopying, CustomRe
 
      - Parameters:
        - atPath: path of file to be fetched.
-       - range: byte range that should be read, default value is whole file. e.g. `..<10` will read first ten bytes.
+       - range: a standard Swift integer range (custom range expressions are rejected) that should be read, default value is whole file. e.g. `..<10` will read first ten bytes.
        - progress: reports progress of received bytes count read and expected content length.
            User must return `true` if they want to continuing or `false` to abort reading.
        - bytes: received bytes count.
@@ -953,8 +953,9 @@ public class SMB2Manager: NSObject, NSSecureCoding, Codable, NSCopying, CustomRe
         progress: ReadProgressHandler,
         completionHandler: @Sendable @escaping (_ result: Result<Data, any Error>) -> Void
     ) where R.Bound: FixedWidthInteger {
-        let range = range?.int64Range ?? 0..<Int64.max
+        let bounds = range == nil ? 0..<Int64.max : range?.int64Range
         with(completionHandler: completionHandler) { client in
+            guard let range = bounds else { throw POSIXError(.EINVAL) }
             guard !range.isEmpty else {
                 return Data()
             }
@@ -976,7 +977,7 @@ public class SMB2Manager: NSObject, NSSecureCoding, Codable, NSCopying, CustomRe
 
      - Parameters:
        - atPath: path of file to be fetched.
-       - range: byte range that should be read, default value is whole file. e.g. `..<10` will read first ten bytes.
+       - range: a standard Swift integer range (custom range expressions are rejected) that should be read, default value is whole file. e.g. `..<10` will read first ten bytes.
        - progress: reports progress of received bytes count read and expected content length.
            User must return `true` if they want to continuing or `false` to abort reading.
        - bytes: received bytes count.
@@ -1056,7 +1057,7 @@ public class SMB2Manager: NSObject, NSSecureCoding, Codable, NSCopying, CustomRe
 
      - Parameters:
        - atPath: path of file to be fetched.
-       - range: byte range that should be read, default value is whole file. e.g. `..<10` will read first ten bytes.
+       - range: a standard Swift integer range (custom range expressions are rejected) that should be read, default value is whole file. e.g. `..<10` will read first ten bytes.
      - Returns: an async stream of `Data` object which contains file contents.
 
      The stream is pull-driven: each chunk is read from the server only when the
@@ -1072,7 +1073,10 @@ public class SMB2Manager: NSObject, NSSecureCoding, Codable, NSCopying, CustomRe
     open func contents<R: RangeExpression>(
         atPath path: String, range: R? = Range<UInt64>?.none
     ) -> AsyncThrowingStream<Data, any Error> where R.Bound: FixedWidthInteger {
-        let range = range?.int64Range ?? 0..<Int64.max
+        let bounds = range == nil ? 0..<Int64.max : range?.int64Range
+        guard let range = bounds else {
+            return AsyncThrowingStream { $0.finish(throwing: POSIXError(.EINVAL)) }
+        }
         let client = self.client
 
         let cursor = SMB2StreamReadCursor(client: client, path: path, offset: range.lowerBound, upperBound: range.upperBound)
