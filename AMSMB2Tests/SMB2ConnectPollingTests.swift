@@ -1,0 +1,99 @@
+import SMB2
+import XCTest
+#if canImport(Darwin)
+import Darwin
+#else
+import Glibc
+#endif
+@testable import AMSMB2
+
+final class SMB2ConnectPollingTests: XCTestCase {
+    #if canImport(Darwin)
+    private let streamSocket = SOCK_STREAM
+    #else
+    private let streamSocket = Int32(SOCK_STREAM.rawValue)
+    #endif
+
+    func testStalledCandidateStartsNextResolvedAddress() throws {
+        // A pipe's read end never becomes writable. It stands in for a pending
+        // connection without relying on the routing or firewall of the test host.
+        let listener = socket(AF_INET, streamSocket, 0)
+        XCTAssertGreaterThanOrEqual(listener, 0)
+        defer { _ = close(listener) }
+        var address = sockaddr_in()
+        address.sin_family = sa_family_t(AF_INET)
+        address.sin_addr.s_addr = inet_addr("127.0.0.1")
+        var size = socklen_t(MemoryLayout.size(ofValue: address))
+        try withUnsafeMutablePointer(to: &address) {
+            try $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                #if canImport(Darwin)
+                let bound = Darwin.bind(listener, $0, size)
+                #else
+                let bound = Glibc.bind(listener, $0, size)
+                #endif
+                guard bound == 0, listen(listener, 1) == 0,
+                      getsockname(listener, $0, &size) == 0 else { throw POSIXError(.EIO) }
+            }
+        }
+        let port = String(UInt16(bigEndian: address.sin_port))
+        let client = try SMB2Client()
+        client.timeout = 1
+        var stalled: [Int32] = [-1, -1]
+        guard pipe(&stalled) == 0 else { throw POSIXError(.EIO) }
+        defer { _ = close(stalled[1]); client.destroyContext() }
+        var hints = addrinfo()
+        hints.ai_family = AF_INET
+        hints.ai_socktype = streamSocket
+        var next: UnsafeMutablePointer<addrinfo>?
+        guard getaddrinfo("127.0.0.1", port, &hints, &next) == 0, let next else {
+            _ = close(stalled[0])
+            throw POSIXError(.EIO)
+        }
+        try waitForConnect(client, candidates: [stalled[0]], nextAddress: next)
+        XCTAssertTrue(client.isActive)
+        XCTAssertNotEqual(client.fileDescriptor.rawValue, stalled[0])
+    }
+
+    func testReadyCandidateWinsOverAnEarlierFailure() throws {
+        let client = try SMB2Client()
+        client.timeout = 1
+        var ready: [Int32] = [-1, -1]
+        guard socketpair(AF_UNIX, streamSocket, 0, &ready) == 0 else { throw POSIXError(.EIO) }
+        defer { _ = close(ready[1]); client.destroyContext() }
+        var failed: [Int32] = [-1, -1]
+        guard pipe(&failed) == 0 else {
+            _ = close(ready[0])
+            throw POSIXError(.EIO)
+        }
+        _ = close(failed[1]) // POLLHUP for the first candidate; the second is writable.
+        try waitForConnect(client, candidates: [failed[0], ready[0]])
+        XCTAssertEqual(client.fileDescriptor.rawValue, ready[0])
+    }
+
+    // Transfer the same ownership of the socket array and address list as the native resolver.
+    private func waitForConnect(_ client: SMB2Client, candidates: [Int32],
+                                nextAddress: UnsafeMutablePointer<addrinfo>? = nil) throws {
+        try client.async_await { context, callback in
+            guard let storage = calloc(candidates.count + (nextAddress == nil ? 0 : 1), MemoryLayout<Int32>.size) else {
+                for fd in candidates { _ = close(fd) }
+                if let nextAddress { freeaddrinfo(nextAddress) }
+                throw POSIXError(.ENOMEM)
+            }
+            let fds = storage.assumingMemoryBound(to: Int32.self)
+            for (i, fd) in candidates.enumerated() { fds[i] = fd }
+            context.pointee.connecting_fds = fds
+            context.pointee.connecting_fds_count = candidates.count
+            context.pointee.addrinfos = nextAddress
+            context.pointee.next_addrinfo = UnsafePointer(nextAddress)
+            // connect_data belongs to native share negotiation. This callback
+            // only tests TCP completion, so use the client userdata slot.
+            smb2_set_opaque(context, callback)
+            context.pointee.connect_cb = { smb, status, data, _ in
+                let callback = smb2_get_opaque(smb)
+                smb2_set_opaque(smb, nil)
+                SMB2Client.generic_handler(smb, status, data, callback)
+            }
+            return 0
+        }
+    }
+}

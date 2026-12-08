@@ -271,14 +271,10 @@ extension SMB2Client {
         ntError.errno
     }
     
-    func whichEvents() throws -> Int16 {
-        try withThreadSafeContext { Int16(truncatingIfNeeded: smb2_which_events($0)) }
-    }
-
-    func service(revents: Int32) throws {
+    private func service(_ event: pollfd) throws {
         try withThreadSafeContext { context in
             isServicing = true
-            let result = smb2_service(context, revents)
+            let result = smb2_service_fd(context, event.fd, Int32(event.revents))
             isServicing = false
             if result < 0 {
                 let description = errorString
@@ -562,17 +558,82 @@ extension SMB2Client {
         }
     }
 
+    /// Native descriptor storage may be freed by any service callback. Copy it
+    /// before polling, service one event, and take a fresh snapshot for the next poll.
+    private struct ReplyPoll {
+        private var sockets: [pollfd] = []
+        private var failed: [Int32: Int16] = [:]
+        private var nextAttempt: TimeInterval?
+
+        mutating func next(context: UnsafeMutablePointer<smb2_context>, milliseconds: Int32) throws -> pollfd? {
+            var count = 0
+            var delay: Int32 = -1
+            guard let fds = smb2_get_fds(context, &count, &delay), count > 0 else {
+                throw POSIXError(.socketNotConnected, description: smb2_get_error(context).map(String.init(cString:)))
+            }
+            let firstFD = fds.pointee
+            let events = Int16(truncatingIfNeeded: smb2_which_events(context))
+            sockets.removeAll(keepingCapacity: true)
+            for fd in UnsafeBufferPointer(start: fds, count: count) {
+                sockets.append(pollfd(fd: failed[fd] == nil ? fd : -1, events: events, revents: 0))
+            }
+
+            let now = ProcessInfo.processInfo.systemUptime
+            var wait = milliseconds
+            if delay >= 0 {
+                let deadline = nextAttempt ?? now + TimeInterval(delay) / 1000
+                nextAttempt = deadline
+                wait = Int32(min(Double(wait), max(0, ((deadline - now) * 1000).rounded(.up))))
+            } else {
+                nextAttempt = nil
+            }
+            let result = sockets.withUnsafeMutableBufferPointer {
+                poll($0.baseAddress, .init($0.count), wait)
+            }
+            if result < 0 {
+                #if canImport(Darwin)
+                let error = Errno(rawValue: Darwin.errno)
+                #elseif canImport(Glibc)
+                let error = Errno(rawValue: Glibc.errno)
+                #else
+                let error = Errno(rawValue: errno)
+                #endif
+                if error == .interrupted || error == .resourceTemporarilyUnavailable { return nil }
+                throw POSIXError(error, description: smb2_get_error(context).map(String.init(cString:)))
+            }
+
+            // A failure on the last scheduled address can make libsmb2 finish the
+            // whole connect. Give other still-pending sockets a chance to connect.
+            let errors = Int16(POLLERR | POLLHUP | POLLNVAL)
+            var event: pollfd?
+            for socket in sockets where socket.revents != 0 {
+                if count == 1 || socket.revents & errors == 0 {
+                    event = socket
+                    break
+                }
+                failed[socket.fd] = socket.revents
+            }
+            if event == nil, failed.count == count, let revents = failed[firstFD] {
+                event = pollfd(fd: firstFD, events: events, revents: revents)
+            }
+            if event == nil, let nextAttempt, ProcessInfo.processInfo.systemUptime >= nextAttempt {
+                // fd -1 asks libsmb2 to start the next resolved address.
+                event = pollfd(fd: -1, events: 0, revents: 0)
+            }
+            if let event {
+                failed.removeAll(keepingCapacity: true)
+                nextAttempt = nil
+                if event.revents & Int16(POLLNVAL) != 0 { throw POSIXError(.EBADF) }
+            }
+            return event
+        }
+    }
+
     private func wait_for_reply(_ cb: CBData, since start: TimeInterval?) throws {
         let startTime = start ?? ProcessInfo.processInfo.systemUptime
+        var sockets = ReplyPoll()
         while !cb.isFinished {
-            var pfd = pollfd()
-            pfd.fd = fileDescriptor.rawValue
-            pfd.events = try whichEvents()
-            if pfd.fd < 0 {
-                // The socket is gone (e.g. closed inside libsmb2); errno is
-                // unrelated on this path, so say what actually happened.
-                throw POSIXError(.socketNotConnected, description: errorString)
-            }
+            let context = try self.context.unwrap()
             let seconds = timeout
             var pollMilliseconds: Int32 = 1000
             if seconds > 0 {
@@ -580,28 +641,12 @@ extension SMB2Client {
                 guard remaining > 0 else { throw POSIXError(.ETIMEDOUT) }
                 pollMilliseconds = Int32(min(1000, (remaining * 1000).rounded(.up)))
             }
-            let pollResult = poll(&pfd, 1, pollMilliseconds)
-            if pollResult < 0 {
-                // The bare `errno` resolves to this client's NT-status
-                // property, which made the EINTR/EAGAIN check compare the
-                // wrong value since it was written.
-                #if canImport(Darwin)
-                let pollErrno = Errno(rawValue: Darwin.errno)
-                #elseif canImport(Glibc)
-                let pollErrno = Errno(rawValue: Glibc.errno)
-                #else
-                let pollErrno = Errno(rawValue: errno)
-                #endif
-                if pollErrno != .resourceTemporarilyUnavailable, pollErrno != .interrupted {
-                    throw POSIXError(pollErrno, description: errorString)
-                }
-            }
+            let event = try sockets.next(context: context, milliseconds: pollMilliseconds)
 
             // Complete queued PDUs while caller-owned buffers are still alive.
             // A PDU already receiving a partial reply is no longer in these queues;
             // the backstop below must abort its context before unwinding.
             let interval = timeout
-            let context = try self.context.unwrap()
             // Native PDU deadlines are fixed at submission. After a live change,
             // use the Swift deadline for this exchange and rearm C on the next one.
             if context.pointee.timeout != Int32(interval) {
@@ -616,10 +661,10 @@ extension SMB2Client {
             }
 
             try checkDeadline(since: startTime)
-            if pfd.revents == 0 { continue }
+            guard let event else { continue }
 
             do {
-                try service(revents: Int32(pfd.revents))
+                try service(event)
             } catch {
                 // A callback that completed while smb2_service() itself ran
                 // carries this operation's real result (a delivered reply, or
