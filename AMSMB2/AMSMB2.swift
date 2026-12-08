@@ -1338,7 +1338,7 @@ public class SMB2Manager: NSObject, NSSecureCoding, Codable, NSCopying, CustomRe
     }
 
     /**
-     Copy files to a new location. Server-side copy: progress is reported per copy chunk (at most 1 MiB each, per MS-SMB2's SRV_COPYCHUNK limit).
+     Copy files to a new location. Server-side copies report progress after each chunk (up to 1 MiB, subject to the server's limit).
 
      Directory copies can return `ENOTSUP` when the server cannot identify the destination
      parent through normalized names or the IDs of its ancestors.
@@ -1366,7 +1366,7 @@ public class SMB2Manager: NSObject, NSSecureCoding, Codable, NSCopying, CustomRe
     }
 
     /**
-     Copy files to a new location. Server-side copy: progress is reported per copy chunk (at most 1 MiB each, per MS-SMB2's SRV_COPYCHUNK limit).
+     Copy files to a new location. Server-side copies report progress after each chunk (up to 1 MiB, subject to the server's limit).
 
      Directory copies can return `ENOTSUP` when the server cannot identify the destination
      parent through normalized names or the IDs of its ancestors.
@@ -1830,23 +1830,20 @@ extension SMB2Manager {
         defer { try? fileSource.close() }
         let size = Int64(clamping: try fileSource.fstat().smb2_size)
         let sourceKey = try fileSource.requestResumeKey()
-        // MS-SMB2 caps a single SRV_COPYCHUNK at 1 MiB regardless of the
-        // negotiated write size.
-        let chunkSize = min(SMB2FileHandle.optimizedWriteSize(on: client), 1_048_576)
+        let preferredSize = UInt32(min(SMB2FileHandle.optimizedWriteSize(on: client), 1_048_576))
         let fileDest = try SMB2FileHandle(forCreatingIfNotExistsAtPath: toPath, on: client)
         defer { try? fileDest.close() }
+        var serverLimit: UInt32?
         var shouldContinue = true
         var offset: UInt64 = 0
         while offset < UInt64(size) {
-            // Compute the per-chunk length in UInt64 before narrowing: converting
-            // size itself to UInt32 traps for files larger than 4 GiB.
-            let length = UInt32(min(UInt64(chunkSize), UInt64(size) - offset))
-            try fileDest.copyChunks(
-                [smb2_srv_copychunk(
-                    source_offset: offset, target_offset: offset, length: length, reserved: 0
-                )],
-                resumeKey: sourceKey
-            )
+            let length = UInt32(min(UInt64(serverLimit ?? preferredSize), UInt64(size) - offset))
+            let chunk = smb2_srv_copychunk(source_offset: offset, target_offset: offset, length: length, reserved: 0)
+            if let limit = try fileDest.copyChunk(chunk, resumeKey: sourceKey) {
+                guard serverLimit == nil else { throw POSIXError(.EINVAL) }
+                serverLimit = limit
+                continue
+            }
             if let progress {
                 shouldContinue = progress(Int64(length), Int64(offset) + Int64(length), size) != nil
             }

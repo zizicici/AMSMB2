@@ -480,36 +480,35 @@ final class SMB2FileHandle: @unchecked Sendable {
         return key
     }
 
-    /// Issues one FSCTL_SRV_COPYCHUNK_WRITE request. The C side encodes the key and
-    /// chunks into the PDU synchronously, so pointer scopes only wrap the call.
-    func copyChunks(_ chunks: [smb2_srv_copychunk], resumeKey: smb2_srv_copychunk_resume_key) throws {
-        _ = try withUnsafePointer(to: resumeKey) { keyPtr in
-            try chunks.withUnsafeBufferPointer { buffer in
+    /// Returns a smaller server limit if the request was rejected before copying any data.
+    func copyChunk(_ chunk: smb2_srv_copychunk, resumeKey: smb2_srv_copychunk_resume_key) throws -> UInt32? {
+        let (status, reply) = try withUnsafePointer(to: resumeKey) { key in
+            try withUnsafePointer(to: chunk) { chunk in
                 try client.async_await(dataHandler: { _, ptr in
-                    guard let reply = ptr?.assumingMemoryBound(to: smb2_srv_copychunk_reply.self).pointee,
-                          reply.chunks_written == chunks.count,
-                          UInt64(reply.total_bytes_written) == chunks.reduce(UInt64(0), { $0 + UInt64($1.length) }) else {
-                        throw POSIXError(.ioError, description: "Server did not confirm the complete copy.")
-                    }
-                }) { context, cbPtr -> Int32 in
-                    guard let handle = try? handle.unwrap() else {
-                        return -Int32(POSIXErrorCode.EIO.rawValue)
-                    }
-                    return smb2_copychunk_async(
-                        context, UInt32(SMB2_FSCTL_SRV_COPYCHUNK_WRITE), keyPtr, handle,
-                        buffer.baseAddress, UInt32(chunks.count),
-                        { smb, status, output, callback in
-                            // This typed C API transfers output ownership even on a limit error.
-                            defer { smb2_free_data(smb, output) }
-                            SMB2Client.generic_handler(smb, status, output, callback)
-                        }, cbPtr
-                    )
+                    try ptr.unwrap().assumingMemoryBound(to: smb2_srv_copychunk_reply.self).pointee
+                }) { context, callback in
+                    smb2_copychunk_async(context, UInt32(SMB2_FSCTL_SRV_COPYCHUNK_WRITE), key,
+                                         try self.handle.unwrap(), chunk, 1, { smb, status, output, callback in
+                        defer { smb2_free_data(smb, output) }
+                        // A positive EINVAL passes the typed limits to Swift's data handler.
+                        // An ordinary error has no limits and follows the usual errno path.
+                        let hasLimits = status == -EINVAL && output != nil &&
+                            UInt32(bitPattern: smb2_get_nterror(smb)) == SMB2_STATUS_INVALID_PARAMETER
+                        SMB2Client.generic_handler(smb, hasLimits ? EINVAL : status, output, callback)
+                    }, callback)
                 }
             }
         }
+        if status == EINVAL {
+            guard let limit = reply.smallerCopyLength(than: chunk.length) else { throw POSIXError(.EINVAL) }
+            return limit
+        }
+        guard status == 0, reply.chunks_written == 1, reply.total_bytes_written == chunk.length else {
+            throw POSIXError(.ioError, description: "Server did not confirm the complete copy.")
+        }
+        return nil
     }
-    
-    
+
     /// Appends one wire page in server order and releases its C entries before the next request.
     func readDirectoryPage(into entries: inout [SMB2DirectoryEntry], limit: Int, since start: TimeInterval) throws -> Bool {
         let remaining = limit - entries.count
@@ -586,6 +585,14 @@ final class SMB2FileHandle: @unchecked Sendable {
                 return smb2_cmd_ioctl_async(context, &request, SMB2Client.generic_handler, cbPtr)
             }
         }
+    }
+}
+
+extension smb2_srv_copychunk_reply {
+    func smallerCopyLength(than attempted: UInt32) -> UInt32? {
+        let limit = min(chunk_bytes_written, total_bytes_written)
+        guard chunks_written > 0, limit > 0, limit < attempted else { return nil }
+        return limit
     }
 }
 

@@ -13,6 +13,17 @@ import XCTest
 import SMB2
 
 final class SMB2WireFormatTests: XCTestCase {
+    func testCopyLimitMustPermitOneStrictlySmallerChunk() {
+        var reply = smb2_srv_copychunk_reply(chunks_written: 1, chunk_bytes_written: 64, total_bytes_written: 32)
+        XCTAssertEqual(reply.smallerCopyLength(than: 128), 32)
+        XCTAssertNil(reply.smallerCopyLength(than: 32))
+        reply.chunks_written = 0
+        XCTAssertNil(reply.smallerCopyLength(than: 128))
+        reply.chunks_written = 1
+        reply.chunk_bytes_written = 0
+        XCTAssertNil(reply.smallerCopyLength(than: 128))
+    }
+
     // MARK: lease create context
 
     func test_leaseContextV1Layout() {
