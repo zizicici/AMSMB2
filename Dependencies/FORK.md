@@ -144,6 +144,19 @@ read stream).
   data. Retain the existing non-replacement and close-error behavior.
   The compound reports one status to Swift, so retrying an EACCES there
   can repeat a rename that succeeded before CLOSE failed.
+  The same helper opens the final source component without
+  FILE_OPEN_REPARSE_POINT. Select this option for renames so a server can
+  rename a link itself, including a dangling link. Verify that moving a
+  link leaves its target in place and retain the hard-link operation's
+  existing CREATE options.
+- Share enumeration opens the `srvsvc` pipe in `lib/smb2-share-enum.c`
+  with APPEND_DATA, EA, attribute and security rights in addition to
+  READ_DATA and WRITE_DATA. APPEND_DATA is also CREATE_PIPE_INSTANCE on a
+  named pipe. A caller allowed to issue RPC calls can be denied this open.
+  Narrow the native CREATE to the data rights needed for PIPE_TRANSCEIVE
+  and continuation READs. Verify enumeration and fragmented RPC replies
+  with an ACL that denies instance creation.
+  [Named pipe access rights](https://learn.microsoft.com/en-us/windows/win32/ipc/named-pipe-security-and-access-rights).
 - When `time_t` is 32 bits (including arm64_32 watchOS), remote dates
   after January 2038 can arrive in Swift with the wrong year. In
   `lib/libsmb2.c`, `fstat_cb_1`, `getinfo_cb_2` and `decode_dirents`
