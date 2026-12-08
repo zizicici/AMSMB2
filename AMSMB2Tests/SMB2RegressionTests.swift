@@ -245,6 +245,19 @@ final class SMB2RegressionTests: XCTestCase {
 
     // MARK: customMirror shows domain/workstation only when set, once each
 
+    func testFirstDownloadReadFailurePreservesExistingLocalFile() throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let original = Data("existing contents".utf8)
+        try original.write(to: url)
+        defer { try? FileManager.default.removeItem(at: url) }
+
+        let output = try XCTUnwrap(OutputStream(url: url, append: false))
+        XCTAssertThrowsError(try output.copyContents(length: 100, chunkSize: 64, read: { _ in
+            throw POSIXError(.EIO)
+        }, progress: nil)) { XCTAssertEqual(($0 as? POSIXError)?.code, .EIO) }
+        XCTAssertEqual(try Data(contentsOf: url), original)
+    }
+
     func testOutputStreamWritesEveryByteAfterShortWrites() throws {
         final class PartialOutput: OutputStream {
             var received = Data()

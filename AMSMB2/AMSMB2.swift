@@ -1903,26 +1903,9 @@ extension SMB2Manager {
         let length = range.upperBound - range.lowerBound
         let size = min(length, filesize - range.lowerBound)
 
-        try stream.withOpenStream {
-            guard size > 0 else { return }
-            var shouldContinue = true
-            var sent: Int64 = 0
-            try file.seek(offset: range.lowerBound, from: .start)
-            while shouldContinue {
-                let prefCount = Int(min(Int64(file.optimizedReadSize), Int64(size - sent)))
-                guard prefCount > 0 else {
-                    break
-                }
-
-                let data = try file.read(length: prefCount)
-                if data.isEmpty {
-                    break
-                }
-                try stream.writeAll(data)
-                sent += Int64(data.count)
-                shouldContinue = progress?(sent, size) ?? true
-            }
-        }
+        if size > 0 { try file.seek(offset: range.lowerBound, from: .start) }
+        try stream.copyContents(length: size, chunkSize: file.optimizedReadSize,
+                                read: file.read(length:), progress: progress)
     }
 
     func write(
