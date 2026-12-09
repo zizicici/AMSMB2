@@ -42,6 +42,12 @@ struct SMB2UploadBuffer {
             oversizedBatch = .buffered(chunk)
             pending = chunk
         } else {
+            // Once a batch reaches 64 KiB, grow it directly to its final capacity.
+            // Incremental growth leaves large intermediate allocations in Darwin's malloc cache.
+            let threshold = 64 << 10
+            if pending.count < threshold, pending.count + chunk.count >= threshold {
+                pending.reserveCapacity(highWaterMark)
+            }
             chunk.withUnsafeBytes { bytes in
                 pending.append(bytes.bindMemory(to: UInt8.self).baseAddress!, count: bytes.count)
             }
