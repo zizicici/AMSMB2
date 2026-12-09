@@ -37,12 +37,16 @@ import SystemPackage
 @objc(AMSMB2Manager)
 #endif
 public class SMB2Manager: SMB2FileOperations, NSSecureCoding, Codable, NSCopying, CustomReflectable, @unchecked Sendable {
-    /// A disconnect retires these requests. Later operations have a separate group and connect lock.
+    /// A disconnect retires these requests. Later operations have a separate group and connect queue.
     private final class Requests: Sendable {
         let operations = DispatchGroup()
         let previousDisconnect = DispatchGroup()
-        let connectLock = NSLock()
+        let connects: DispatchQueue
         let cancellation = SMB2Client.Cancellation()
+
+        init(queue: DispatchQueue) {
+            connects = DispatchQueue(label: "AMSMB2.connect", target: queue)
+        }
     }
 
     private struct GracefulDisconnect: Sendable {
@@ -58,7 +62,7 @@ public class SMB2Manager: SMB2FileOperations, NSSecureCoding, Codable, NSCopying
     private let clientLock = NSLock()
     private var session: SMBSession?
     private var replacedSessions: [WeakSession] = []
-    private var requests = Requests()
+    private var requests: Requests
     private var draining: [ObjectIdentifier: GracefulDisconnect] = [:]
 
     override func selectedSession() -> SMBSession? { clientLock.withLock { session } }
@@ -208,6 +212,7 @@ public class SMB2Manager: SMB2FileOperations, NSSecureCoding, Codable, NSCopying
         self.credentials = credentials
         configuredTimeout = .init(timeout)
         let q = DispatchQueue(label: "smb2_queue_" + (url.host ?? ""), qos: .default, attributes: .concurrent)
+        requests = Requests(queue: q)
         super.init(queue: q)
     }
 
@@ -345,9 +350,7 @@ public class SMB2Manager: SMB2FileOperations, NSSecureCoding, Codable, NSCopying
     open func connectShare(
         name: String, encrypted: Bool = false, completionHandler: SimpleCompletionHandler
     ) {
-        perform({ requests in
-            requests.connectLock.lock()
-            defer { requests.connectLock.unlock() }
+        perform(onConnectQueue: true, { requests in
             let state = try self.currentSession(for: requests)
             if let state, state.encrypted == encrypted, state.share.utf8.elementsEqual(name.utf8) {
                 // A cached transport may have gone idle. A fresh TREE_CONNECT already confirms the share.
@@ -409,7 +412,7 @@ public class SMB2Manager: SMB2FileOperations, NSSecureCoding, Codable, NSCopying
         replacedSessions.removeAll()
         let submitted = requests
         let cancellation = submitted.cancellation
-        let next = Requests()
+        let next = Requests(queue: q)
         let closed = next.previousDisconnect
         closed.enter()
         requests = next
@@ -519,8 +522,8 @@ public class SMB2Manager: SMB2FileOperations, NSSecureCoding, Codable, NSCopying
 }
 
 extension SMB2Manager {
-    private func perform<T>(
-        _ operation: @Sendable @escaping (Requests) throws -> T,
+    private func perform<T: Sendable>(
+        onConnectQueue: Bool = false, _ operation: @Sendable @escaping (Requests) throws -> T,
         completion: @Sendable @escaping (Result<T, any Error>) -> Void
     ) {
         clientLock.lock()
@@ -528,13 +531,16 @@ extension SMB2Manager {
         submitted.operations.enter()
         clientLock.unlock()
         let task = SMBTaskOperation.caller
-        q.async {
+        let queue = onConnectQueue ? submitted.connects : q
+        queue.async { [q] in
             let result = Result {
                 try task?.check()
                 return try SMBTaskOperation.$current.withValue(task) { try operation(submitted) }
             }
             submitted.operations.leave()
-            completion(result)
+            // A user completion can synchronously wait for another connect.
+            if onConnectQueue { q.async { completion(result) } }
+            else { completion(result) }
         }
     }
 
