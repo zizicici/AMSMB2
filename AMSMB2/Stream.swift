@@ -312,37 +312,40 @@ public class AsyncInputStream<Seq>: InputStream, @unchecked Sendable where Seq: 
         condition.broadcast()
     }
 
+    // The iOS SDK marks Foundation.Stream as non-Sendable. The producer only
+    // uses the stream's condition-protected methods, through a weak reference.
+    private struct ProducerTarget: @unchecked Sendable {
+        weak var stream: AsyncInputStream?
+    }
+
     private func prefetchData(_ makeIterator: @escaping @Sendable () -> Seq.AsyncIterator) -> Task<Void, Never> {
-        // [weak self]: a producer parked in next() forever must not pin the
-        // stream (and its residual buffer) after the consumer went away.
-        // self is re-resolved per block, so the strong reference only spans
-        // the chunk handoff, never the await.
+        let target = ProducerTarget(stream: self)
         let space = spaceAvailable.stream
-        return Task { @Sendable [weak self] in
+        return Task { @Sendable in
             var iterator = makeIterator()
             var wake = space.makeAsyncIterator()
             do {
                 while !Task.isCancelled {
-                    while self?.prefetchHasSpace(for: nil) == false {
+                    while target.stream?.prefetchHasSpace(for: nil) == false {
                         guard await wake.next() != nil else { return }
                     }
                     let pending: (chunk: Data, mustWait: Bool)
                     do {
                         guard !Task.isCancelled, let element = try await iterator.next() else { break }
-                        guard let stream = self else { return }
+                        guard let stream = target.stream else { return }
                         // Data.init(sequence:) can copy even a contiguous bytesNoCopy element.
                         pending = stream.prepareForAppend((element as? Data) ?? Data(element))
                     }
                     if pending.mustWait {
-                        while self?.prefetchHasSpace(for: pending.chunk.count) == false {
+                        while target.stream?.prefetchHasSpace(for: pending.chunk.count) == false {
                             guard await wake.next() != nil else { return }
                         }
                     }
-                    guard self?.prefetchAppend(pending.chunk) == true else { return }
+                    guard target.stream?.prefetchAppend(pending.chunk) == true else { return }
                 }
-                self?.producerDidFinish(error: nil)
+                target.stream?.producerDidFinish(error: nil)
             } catch {
-                self?.producerDidFinish(error: error)
+                target.stream?.producerDidFinish(error: error)
             }
         }
     }

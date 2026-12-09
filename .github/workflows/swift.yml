@@ -24,6 +24,10 @@ jobs:
     - name: Test
       # Server-dependent tests skip themselves without SMB_SERVER/SMB_SHARE.
       run: swift test
+    - name: Build iOS Release
+      run: >-
+        xcodebuild -scheme AMSMB2 -configuration Release
+        -destination 'generic/platform=iOS' CODE_SIGNING_ALLOWED=NO build
 
   linux:
     name: Build and test (Linux)
