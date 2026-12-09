@@ -115,6 +115,38 @@ final class SMB2RegressionTests: XCTestCase {
 
     // MARK: AsyncInputStream bridges async producers with blocking semantics
 
+    func testUploadReleasesSequenceWhileItsIteratorIsStillReading() async throws {
+        final class Storage: Sendable {
+            let released: XCTestExpectation
+            init(_ released: XCTestExpectation) { self.released = released }
+            deinit { released.fulfill() }
+        }
+        struct Source: AsyncSequence, Sendable {
+            let feed: AsyncThrowingStream<Data, any Error>
+            let storage: Storage
+
+            func makeAsyncIterator() -> AsyncThrowingStream<Data, any Error>.Iterator { feed.makeAsyncIterator() }
+        }
+
+        let (client, peer) = try makeClient()
+        defer { client.destroyContext(); _ = close(peer) }
+        let session = SMBSession(client: client, share: "test", encrypted: false, queue: .global())
+        let released = expectation(description: "Sequence storage released")
+        let (feed, producer) = AsyncThrowingStream<Data, any Error>.makeStream()
+        let upload = Task {
+            try await session.write(stream: Source(feed: feed, storage: Storage(released)), toPath: "file", progress: nil)
+        }
+        await fulfillment(of: [released], timeout: 5)
+        // Finish the pending first read before a remote file is created.
+        producer.finish(throwing: POSIXError(.EIO))
+        do {
+            try await upload.value
+            XCTFail("Expected the producer error")
+        } catch let error as POSIXError {
+            XCTAssertEqual(error.code, .EIO)
+        }
+    }
+
     func testUploadReleasesOrdinarySourceSlicesBeforeTheFirstRead() {
         let (source, producer) = AsyncStream<Data>.makeStream()
         let stream = AsyncInputStream(stream: source)

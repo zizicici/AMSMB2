@@ -60,8 +60,7 @@ final class SMBUploadSource<Seq>: @unchecked Sendable where Seq: AsyncSequence, 
 
     // All guarded by `condition`.
     private var buffer = SMB2UploadBuffer()
-    private var isProducerFinished = false
-    private var producerError: (any Error)?
+    private var producerResult: Result<Void, any Error>?
     private var status: Stream.Status = .notOpen
     private var theError: (any Error)?
 
@@ -87,13 +86,15 @@ final class SMBUploadSource<Seq>: @unchecked Sendable where Seq: AsyncSequence, 
 
     func open(batchSize: Int = 4 << 20) {
         condition.lock()
-        if status == .notOpen, let makeIterator {
-            self.makeIterator = nil
-            buffer = SMB2UploadBuffer(highWaterMark: min(batchSize, 4 << 20))
-            status = .open
-            producer = prefetchData(makeIterator, batchSize: buffer.highWaterMark)
+        guard status == .notOpen, let factory = makeIterator.take() else {
+            condition.unlock()
+            return
         }
+        buffer = SMB2UploadBuffer(highWaterMark: min(batchSize, 4 << 20))
+        status = .open
+        producer = prefetchData(factory, batchSize: buffer.highWaterMark)
         condition.unlock()
+        withExtendedLifetime(factory) {}
     }
 
     func close() {
@@ -132,22 +133,25 @@ final class SMBUploadSource<Seq>: @unchecked Sendable where Seq: AsyncSequence, 
         while true {
             switch status {
             case .open:
+                if buffer.count == 0 && producerResult == nil {
+                    condition.wait()
+                    continue
+                }
+                var chunk: Data?
                 if buffer.count > 0 {
                     borrowed = buffer.oversizedOwner
-                    let chunk = buffer.take(upTo: limit)
-                    if buffer.count == 0, isProducerFinished {
-                        theError = producerError
-                        status = producerError == nil ? .atEnd : .error
-                    }
+                    chunk = buffer.take(upTo: limit)
                     spaceAvailable.continuation.yield(())
-                    return chunk
                 }
-                if isProducerFinished {
-                    theError = producerError
-                    status = producerError == nil ? .atEnd : .error
-                } else {
-                    condition.wait()
+                if buffer.count == 0, let producerResult {
+                    switch producerResult {
+                    case .success: status = .atEnd
+                    case let .failure(error):
+                        theError = error
+                        status = .error
+                    }
                 }
+                if let chunk { return chunk }
             case .atEnd:
                 return Data()
             default:
@@ -159,7 +163,7 @@ final class SMBUploadSource<Seq>: @unchecked Sendable where Seq: AsyncSequence, 
     var hasBytesAvailable: Bool {
         condition.lock()
         defer { condition.unlock() }
-        return buffer.count > 0 || (!isProducerFinished && status == .open)
+        return buffer.count > 0 || (producerResult == nil && status == .open)
     }
 
     // Synchronous helpers so NSCondition stays out of async contexts.
@@ -195,13 +199,10 @@ final class SMBUploadSource<Seq>: @unchecked Sendable where Seq: AsyncSequence, 
         return .accepted(roomForNext: room)
     }
 
-    private func producerDidFinish(error: (any Error)?) {
+    private func producerDidFinish(_ result: Result<Void, any Error>) {
         condition.lock()
         defer { condition.unlock() }
-        isProducerFinished = true
-        if let error {
-            producerError = error
-        }
+        producerResult = result
         condition.broadcast()
     }
 
@@ -217,8 +218,10 @@ final class SMBUploadSource<Seq>: @unchecked Sendable where Seq: AsyncSequence, 
     private func prefetchData(_ makeIterator: @escaping @Sendable () -> Seq.AsyncIterator,
                               batchSize: Int) -> Task<Void, Never> {
         let space = spaceAvailable.stream
-        return Task { @Sendable [weak self] in
-            var iterator = makeIterator()
+        var factory: (@Sendable () -> Seq.AsyncIterator)? = makeIterator
+        return Task { [weak self] in
+            // The task takes the factory once. Only the iterator belongs to the read loop.
+            var iterator = factory.take()!()
             var wake = space.makeAsyncIterator()
             var remaining: Seq.Element.SubSequence?
             do {
@@ -245,9 +248,9 @@ final class SMBUploadSource<Seq>: @unchecked Sendable where Seq: AsyncSequence, 
                         }
                     }
                 }
-                self?.producerDidFinish(error: nil)
+                self?.producerDidFinish(.success(()))
             } catch {
-                self?.producerDidFinish(error: error)
+                self?.producerDidFinish(.failure(error))
             }
         }
     }

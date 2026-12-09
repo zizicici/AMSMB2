@@ -922,10 +922,10 @@ public class SMB2FileOperations: NSObject, @unchecked Sendable {
      - Throws: `POSIXErrorCode.EIO` if the server acknowledges a non-empty write with zero bytes written (a spin-guard, not a retryable condition).
      */
     open func write<S>(
-        stream: S, toPath path: String, progress: WriteProgressHandler
+        stream: consuming S, toPath path: String, progress: WriteProgressHandler
     ) async throws where S: AsyncSequence & Sendable, S.Element: DataProtocol, S: SendableMetatype, S.Element: SendableMetatype, S.AsyncIterator: SendableMetatype {
         try Task.checkCancellation()
-        let input = SMBUploadSource(stream: stream)
+        let input = SMBUploadSource(stream: consume stream)
         try await withTaskCancellationHandler { @Sendable [self] in
             try await SMBTaskOperation.run { completion in
                 upload(input, toPath: path, chunkSize: 0, progress: progress,
