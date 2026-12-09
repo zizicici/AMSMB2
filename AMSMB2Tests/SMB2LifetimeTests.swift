@@ -97,13 +97,15 @@ final class SMB2LifetimeTests: XCTestCase {
     }
 
     func testTreeProbeChecksShareWithoutListingOrMetadataAccess() throws {
-        let probes: [(share: String, path: String, status: UInt32)] = [
-            ("disk", "", UInt32(SMB2_STATUS_SUCCESS)),
-            ("disk", "", UInt32(SMB2_STATUS_ACCESS_DENIED)),
-            ("disk", "", UInt32(SMB2_STATUS_NETWORK_NAME_DELETED)),
-            ("ipc$", "srvsvc", UInt32(SMB2_STATUS_SUCCESS)),
+        let probes: [(share: String, path: String, status: UInt32, disconnects: Bool)] = [
+            ("disk", "", UInt32(SMB2_STATUS_SUCCESS), false),
+            ("disk", "", UInt32(SMB2_STATUS_ACCESS_DENIED), false),
+            ("disk", "", UInt32(SMB2_STATUS_NETWORK_NAME_DELETED), false),
+            ("ipc$", "srvsvc", UInt32(SMB2_STATUS_SUCCESS), false),
+            ("disk", "", UInt32(SMB2_STATUS_ACCESS_DENIED), true),
+            ("disk", "", UInt32(SMB2_STATUS_SUCCESS), true),
         ]
-        for (share, path, status) in probes {
+        for (share, path, status, disconnects) in probes {
             let (client, peer) = try makeClient()
             let finished = expectation(description: "tree probe replied")
             DispatchQueue.global().async {
@@ -111,6 +113,10 @@ final class SMB2LifetimeTests: XCTestCase {
                 func send(_ packet: Data) throws {
                     var length = UInt32(packet.count).bigEndian
                     try sendAll(peer, withUnsafeBytes(of: &length) { Data($0) } + packet)
+                }
+                func finalReply(_ packet: Data) throws {
+                    try send(packet)
+                    if disconnects { XCTAssertEqual(shutdown(peer, Int32(SHUT_WR)), 0) }
                 }
                 do {
                     let open = try receivePacket(peer)
@@ -129,7 +135,7 @@ final class SMB2LifetimeTests: XCTestCase {
                     var header = response(for: open)
                     header.put(status, at: 8)
                     guard status == SMB2_STATUS_SUCCESS else {
-                        try send(header + Data([9, 0, 0, 0, 0, 0, 0, 0]))
+                        try finalReply(header + Data([9, 0, 0, 0, 0, 0, 0, 0]))
                         return
                     }
                     let fileID = Data((1...16).map(UInt8.init))
@@ -142,12 +148,22 @@ final class SMB2LifetimeTests: XCTestCase {
                     XCTAssertEqual(close[72..<88], fileID)
                     var closed = Data(repeating: 0, count: 60)
                     closed.put(UInt16(60), at: 0)
-                    try send(response(for: close) + closed)
+                    try finalReply(response(for: close) + closed)
                 } catch { XCTFail("Tree probe peer: \(error)") }
             }
             if status == SMB2_STATUS_NETWORK_NAME_DELETED {
                 XCTAssertThrowsError(try client.verifyTree(share: share))
                 XCTAssertFalse(client.isActive)
+            } else if disconnects {
+                // A probe can win the race with EOF. If the owner has already
+                // consumed it, verification must fail even after a usable reply.
+                do {
+                    try client.verifyTree(share: share)
+                    XCTAssertTrue(client.isActive)
+                } catch {
+                    XCTAssertEqual((error as? POSIXError)?.code, .ENOTCONN)
+                    XCTAssertFalse(client.isActive)
+                }
             } else {
                 XCTAssertNoThrow(try client.verifyTree(share: share))
                 XCTAssertTrue(client.isActive)

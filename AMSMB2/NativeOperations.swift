@@ -48,7 +48,7 @@ extension SMB2Client {
     func verifyTree(share: String) throws {
         // IPC$ has no directory root. Check its srvsvc pipe instead.
         let path = share.lowercased() == "ipc$" ? "srvsvc" : ""
-        let file: SMB2FileHandle
+        let file: SMB2FileHandle?
         do {
             // ECHO only verifies the transport. An OPEN checks the tree
             // without requesting data access, directory listing, or metadata.
@@ -56,9 +56,14 @@ extension SMB2Client {
                                       createDisposition: .open, on: self)
         } catch POSIXError.EACCES {
             // Servers check the tree before evaluating the object's ACL.
-            return
+            file = nil
         }
-        try file.close(requireAcknowledgement: true)
+        try file?.close(requireAcknowledgement: true)
+        // The native owner can deliver a final reply and retire the socket in
+        // the same service call. A tree probe must confirm a reusable transport.
+        guard isActive else {
+            throw POSIXError(.ENOTCONN)
+        }
     }
 }
 
