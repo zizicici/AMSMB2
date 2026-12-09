@@ -16,6 +16,46 @@ import FoundationNetworking
 @testable import AMSMB2
 
 final class SMB2LifetimeTests: XCTestCase {
+    func testCancelledSymlinkDeletesTheFileCreatedForItsReparsePoint() async throws {
+        let (client, peer) = try makeClient()
+        defer { client.destroyContext(); _ = close(peer) }
+        let session = SMBSession(lifetime: .init(client: client, share: "test", encrypted: false), queue: .global())
+        func reply(to request: Data, body: Data) throws {
+            let packet = response(for: request) + body
+            var length = UInt32(packet.count).bigEndian
+            try sendAll(peer, withUnsafeBytes(of: &length) { Data($0) } + packet)
+        }
+
+        let link = Task { try await session.createSymbolicLink(atPath: "link", withDestinationPath: "target") }
+        let create = try receivePacket(peer)
+        XCTAssertEqual(create.number(at: 12, UInt16.self), UInt16(SMB2_CREATE.rawValue))
+        link.cancel()
+        let fileID = Data((1...16).map(UInt8.init))
+        var created = Data(repeating: 0, count: 88)
+        created.put(UInt16(89), at: 0)
+        created.replaceSubrange(64..<80, with: fileID)
+        try reply(to: create, body: created)
+
+        let deletion = try receivePacket(peer)
+        guard deletion.number(at: 12, UInt16.self) == UInt16(SMB2_SET_INFO.rawValue) else {
+            XCTFail("Cancellation must mark the new file for deletion before closing it")
+            return
+        }
+        XCTAssertEqual(deletion[67], UInt8(SMB2_FILE_DISPOSITION_INFORMATION))
+        XCTAssertEqual(deletion[80..<96], fileID)
+        XCTAssertEqual(deletion[Int(deletion.number(at: 72, UInt16.self))], 1)
+        try reply(to: deletion, body: Data([2, 0]))
+        let closeRequest = try receivePacket(peer)
+        XCTAssertEqual(closeRequest.number(at: 12, UInt16.self), UInt16(SMB2_CLOSE.rawValue))
+        XCTAssertEqual(closeRequest[72..<88], fileID)
+        var closed = Data(repeating: 0, count: 60)
+        closed.put(UInt16(60), at: 0)
+        try reply(to: closeRequest, body: closed)
+        do { try await link.value; XCTFail("The cancelled operation succeeded") }
+        catch { XCTAssertTrue(error is CancellationError) }
+        XCTAssertTrue(client.isActive)
+    }
+
     func testInlineCallbackAndSubmissionRejectionKeepTheContextUsable() throws {
         let (client, peer) = try makeClient()
         defer { client.destroyContext(); _ = close(peer) }
