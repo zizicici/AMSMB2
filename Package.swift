@@ -59,6 +59,7 @@ let package = Package(
             sources: [
                 "libsmb2/lib",
                 "directory-page.c",
+                "open-options.c",
             ],
             publicHeadersPath: "smb2-module",
             cSettings: [

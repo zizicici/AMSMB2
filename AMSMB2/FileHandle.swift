@@ -29,7 +29,10 @@ typealias smb2fh = OpaquePointer
 var _O_SYNC: CInt { O_SYNC }
 
 
-#if os(Linux) || os(Android) || os(OpenBSD)
+#if os(Linux) || os(Android)
+@usableFromInline
+let O_SYMLINK: CInt = amsmb2_open_symlink_flags()
+#elseif os(OpenBSD)
 @usableFromInline
 let O_SYMLINK: CInt = O_NOFOLLOW
 #endif
@@ -58,16 +61,10 @@ extension FileDescriptor.OpenOptions {
     }
 
 #if !canImport(Darwin)
-    /// Indicates that opening the file
-    /// opens symbolic links instead of following them.
-    ///
-    /// If you specify this option
-    /// and the file path you pass to
-    /// <doc:FileDescriptor/open(_:_:options:permissions:retryOnInterrupt:)-2266j>
-    /// is a symbolic link,
-    /// then the link itself is opened instead of what it links to.
-    ///
-    /// The corresponding C constant is `O_SYMLINK`.
+    /// Opens the final symbolic link itself where the platform supports link descriptors.
+    /// Linux and Android return a path-only descriptor suitable for metadata operations,
+    /// including when the final component is an ordinary file. On OpenBSD this option
+    /// uses `O_NOFOLLOW` and opening a final symbolic link fails with `ELOOP`.
     @_alwaysEmitIntoClient
     public static var symlink: FileDescriptor.OpenOptions { .init(rawValue: _O_SYMLINK) }
 

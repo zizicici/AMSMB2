@@ -11,6 +11,7 @@ module SMB2 [system] [extern_c] {
     module Internal {
         header "../libsmb2/include/libsmb2-private.h"
         header "directory-page.h"
+        header "open-options.h"
     }
 
     export *
