@@ -46,7 +46,7 @@ enum SMB2Directory {
     static func read(_ directory: SMB2FileHandle, on client: SMB2Client, maxEntries: Int?,
                      start: TimeInterval = ProcessInfo.processInfo.systemUptime) throws -> [SMB2DirectoryEntry] {
         var entries = [SMB2DirectoryEntry]()
-        while try directory.readDirectoryPage(into: &entries, limit: maxEntries ?? Int.max, since: start) {
+        while try directory.readDirectoryPage(into: &entries, limit: maxEntries ?? Int.max, firstPage: entries.isEmpty, since: start) {
             try client.checkDeadline(since: start)
         }
         try client.checkDeadline(since: start)

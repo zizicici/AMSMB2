@@ -116,7 +116,9 @@ struct SMB2CopyDirectory {
         var remaining = SMB2Directory.recursiveListingMaxEntries
         while remaining > 0 {
             var page: [SMB2DirectoryEntry] = []
-            guard try file.readDirectoryPage(into: &page, limit: min(64, remaining), since: start) else { return nil }
+            guard try file.readDirectoryPage(into: &page, limit: min(64, remaining),
+                                             firstPage: remaining == SMB2Directory.recursiveListingMaxEntries,
+                                             since: start) else { return nil }
             if let parent = page.first(where: { $0.name == ".." }) { return parent.st.smb2_ino }
             remaining -= page.count
         }

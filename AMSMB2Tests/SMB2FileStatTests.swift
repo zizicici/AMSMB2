@@ -15,6 +15,45 @@ import Glibc
 @testable import AMSMB2
 
 final class SMB2FileStatTests: XCTestCase {
+    func testOnlyAnInitialDirectoryQueryTreatsNoSuchFileAsEmpty() throws {
+        for sendEntry in [false, true] {
+            try withPeer(serve: { fd in
+                let peer = RemovalPeer(fd: fd)
+                try peer.open("dir", handle: 1, access: .listDirectory, share: [.read, .write], reparsePoint: false)
+                if sendEntry {
+                    let query = try receivePacket(fd)
+                    XCTAssertEqual(query.integer(at: 12, as: UInt16.self), UInt16(SMB2_QUERY_DIRECTORY.rawValue))
+                    var entry = Data(repeating: 0, count: 80)
+                    entry.put(UInt32(2), at: 60)
+                    entry.append(contentsOf: [120, 0]) // UTF-16LE "x"
+                    try sendPacket(fd, queryResponse(for: query, output: entry))
+                }
+                let query = try receivePacket(fd)
+                XCTAssertEqual(query.integer(at: 12, as: UInt16.self), UInt16(SMB2_QUERY_DIRECTORY.rawValue))
+                try sendPacket(fd, queryResponse(for: query, status: UInt32(SMB2_STATUS_NO_SUCH_FILE), output: Data()))
+                try peer.close(handles: [1])
+            }) { client in
+                if sendEntry {
+                    XCTAssertThrowsError(try SMB2Directory.read("dir", on: client)) {
+                        XCTAssertEqual(($0 as? POSIXError)?.code, .ENOENT)
+                    }
+                } else {
+                    XCTAssertTrue(try SMB2Directory.read("dir", on: client).isEmpty)
+                }
+            }
+        }
+        // The same status from CREATE means that the requested directory does not exist.
+        try withPeer(serve: { fd in
+            let open = try receivePacket(fd)
+            XCTAssertEqual(open.integer(at: 12, as: UInt16.self), UInt16(SMB2_CREATE.rawValue))
+            try sendPacket(fd, queryResponse(for: open, status: UInt32(SMB2_STATUS_NO_SUCH_FILE), output: Data()))
+        }) { client in
+            XCTAssertThrowsError(try SMB2Directory.read("missing", on: client)) {
+                XCTAssertEqual(($0 as? POSIXError)?.code, .ENOENT)
+            }
+        }
+    }
+
     func testRemovalIdentityDetectsAChangedBirthTimeWithAReusedOrMissingFileNumber() {
         var listed = smb2_stat_64()
         listed.smb2_type = UInt32(SMB2_TYPE_FILE)
@@ -401,7 +440,8 @@ private struct RemovalPeer {
         return packet
     }
 
-    func open(_ path: String, handle: UInt8, access: SMB2FileHandle.Access, share: SMB2FileHandle.ShareAccess) throws {
+    func open(_ path: String, handle: UInt8, access: SMB2FileHandle.Access, share: SMB2FileHandle.ShareAccess,
+              reparsePoint: Bool = true) throws {
         let request = try receive(SMB2_CREATE)
         let start = Int(request.integer(at: 108, as: UInt16.self))
         let length = Int(request.integer(at: 110, as: UInt16.self))
@@ -409,7 +449,7 @@ private struct RemovalPeer {
         XCTAssertEqual(name?.replacingOccurrences(of: "\\", with: "/"), path)
         XCTAssertEqual(request.integer(at: 88, as: UInt32.self), access.rawValue)
         XCTAssertEqual(request.integer(at: 96, as: UInt32.self), share.rawValue)
-        XCTAssertNotEqual(request.integer(at: 104, as: UInt32.self) & UInt32(SMB2_FILE_OPEN_REPARSE_POINT), 0)
+        XCTAssertEqual(request.integer(at: 104, as: UInt32.self) & UInt32(SMB2_FILE_OPEN_REPARSE_POINT) != 0, reparsePoint)
         var body = Data(repeating: 0, count: 88)
         body.put(UInt16(89), at: 0)
         body.replaceSubrange(64..<80, with: Data(repeating: handle, count: 16))

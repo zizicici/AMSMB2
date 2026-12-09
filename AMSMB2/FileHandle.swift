@@ -460,8 +460,20 @@ final class SMB2FileHandle: @unchecked Sendable {
         return nil
     }
 
+    private static let directoryReply: smb2_command_cb = { smb, status, data, callback in
+        SMB2Client.generic_handler(smb, status, status == 0 ? data : nil, callback)
+    }
+
+    private static let initialDirectoryReply: smb2_command_cb = { smb, status, data, callback in
+        // An initial wildcard search with no matches can report NO_SUCH_FILE.
+        let result = UInt32(bitPattern: status) == SMB2_STATUS_NO_SUCH_FILE
+            ? Int32(bitPattern: UInt32(SMB2_STATUS_NO_MORE_FILES)) : status
+        SMB2FileHandle.directoryReply(smb, result, data, callback)
+    }
+
     /// Appends one wire page in server order and releases its C entries before the next request.
-    func readDirectoryPage(into entries: inout [SMB2DirectoryEntry], limit: Int, since start: TimeInterval) throws -> Bool {
+    func readDirectoryPage(into entries: inout [SMB2DirectoryEntry], limit: Int, firstPage: Bool,
+                           since start: TimeInterval) throws -> Bool {
         let remaining = limit - entries.count
         // Even with a tiny remaining budget, leave space for a maximum-length name.
         let byteLimit = UInt32(max(4096, min(remaining, 131_072) * 80))
@@ -491,9 +503,8 @@ final class SMB2FileHandle: @unchecked Sendable {
             request.output_buffer_length = min(byteLimit, amsmb2_directory_page_size(context))
             return "*".withCString { name in
                 request.name = name
-                return smb2_cmd_query_directory_async(context, &request, { smb, status, data, callback in
-                    SMB2Client.generic_handler(smb, status, status == 0 ? data : nil, callback)
-                }, callback)
+                let reply = firstPage ? Self.initialDirectoryReply : Self.directoryReply
+                return smb2_cmd_query_directory_async(context, &request, reply, callback)
             }
         }
         if status == SMB2_STATUS_NO_MORE_FILES { return false }
