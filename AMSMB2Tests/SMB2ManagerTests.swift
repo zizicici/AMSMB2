@@ -159,10 +159,12 @@ class SMB2ManagerTests: XCTestCase, @unchecked Sendable {
         try await manager.write(data: payload, toPath: path, progress: nil)
         addTeardownBlock { try? await manager.removeFile(atPath: path) }
         let session = try await manager.openSession(name: share, encrypted: encrypted)
-        let stream: AsyncThrowingStream<Data, any Error> = session.contents(atPath: path, range: (payload.count - 1)...)
+        let stream: AsyncThrowingStream<Data, any Error> = session.contents(atPath: path, range: 0..<payload.count)
         var first = stream.makeAsyncIterator()
-        let byte = try await first.next()
-        XCTAssertEqual(byte, payload.suffix(1))
+        let chunk = try await first.next()
+        let count = try XCTUnwrap(chunk?.count)
+        XCTAssertLessThan(count, payload.count)
+        XCTAssertEqual(chunk, payload.prefix(count))
 
         let gate = DispatchSemaphore(value: 0)
         session.client.enqueueNative { _ = gate.wait(timeout: .now() + 15) }
@@ -469,8 +471,7 @@ class SMB2ManagerTests: XCTestCase, @unchecked Sendable {
         }
     }
 
-    /// Guards the pull-driven read stream: a slow consumer still receives the
-    /// complete file across multiple chunks.
+    /// A slow consumer still receives the complete file across multiple chunks.
     func testStreamReadCompleteForSlowConsumer() async throws {
         let file = fileName(postfix: UUID().uuidString)
         let smb = SMB2Manager(url: server, credential: credential)!

@@ -51,7 +51,7 @@ A graceful close finishes previously accepted transfers, including their final f
 
 A connection's timeout includes hostname resolution. The system resolver runs synchronously, so cancellation and deadline checks resume after it returns. Local transfers using a named pipe also depend on its peer to unblock file I/O.
 
-Async sequence uploads coalesce small elements into batches of up to one write chunk, capped at 4 MiB of unread ordinary data. A larger element is consumed in slices. The producer can hold one additional element while waiting for space. Downloads using `AsyncThrowingStream` read one chunk per pull.
+Async sequence uploads coalesce small elements into batches of up to one write chunk, capped at 4 MiB of unread ordinary data. A larger element is consumed in slices. The producer can hold one additional element while waiting for space. Downloads using `AsyncThrowingStream` start on the first pull and read at most one chunk ahead of the consumer.
 
 Directory copies read source files as they are reached and create each nonempty destination directory when entering it. A progress stop or error leaves the entries created up to that point.
 

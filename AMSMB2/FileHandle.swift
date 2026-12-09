@@ -77,7 +77,7 @@ extension FileDescriptor.OpenOptions {
 final class SMB2FileHandle: @unchecked Sendable {
     private let client: SMB2Client
     private var handle: smb2fh?
-    private let createEndOfFile: UInt64?
+    let createEndOfFile: UInt64?
     let createAttributes: Attributes?
 
     convenience init(forReadingAtPath path: String, on client: SMB2Client) throws {

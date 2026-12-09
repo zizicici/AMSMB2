@@ -175,11 +175,41 @@ enum SMBFileTransfer {
 
 /// The stream's serial queue owns the file handle, offset and terminal state.
 final class SMB2StreamReadCursor: @unchecked Sendable {
+    // The native queue fills and consumes this slot in submission order.
+    private final class ReadAhead: @unchecked Sendable {
+        private var result: Result<Data, any Error>?
+
+        init(file: SMB2FileHandle, range: SMBTransferRange, on session: SMBSession) {
+            let task = SMBTaskOperation.current
+            session.client.enqueueNative { [weak self, weak session] in
+                guard let self, let session, (try? session.begin()) != nil else { return }
+                defer { session.operations.leave() }
+                if let task, (try? task.check()) == nil { return }
+                let length = range.nextLength(upTo: file.streamReadSize(at: range.offset))
+                result = Result { try file.read(length: length) }
+            }
+        }
+
+        func consume(on client: SMB2Client) throws -> Data? {
+            try client.withLockedContext { context in
+                guard let result else { return nil }
+                // Commit delivery against cancellation just as a demanded READ would.
+                try SMBTaskOperation.current?.submitting()
+                let bytes = try result.get()
+                guard context != nil else { throw POSIXError(.ENOTCONN) }
+                try client.cancellation.check()
+                // The file may have grown since a speculative EOF. Retry it on demand.
+                return bytes.isEmpty ? nil : bytes
+            }
+        }
+    }
+
     private var session: SMBSession?
     private let path: String
     private let reads = DispatchQueue(label: "AMSMB2.stream.read", target: .global())
     private var file: SMB2FileHandle?
     private var range: SMBTransferRange
+    private var ahead: ReadAhead?
 
     init(session: SMBSession?, path: String, range: Range<Int64>) {
         self.session = range.isEmpty ? nil : session
@@ -202,6 +232,7 @@ final class SMB2StreamReadCursor: @unchecked Sendable {
     private func finish() -> SMB2FileHandle? {
         range.offset = range.end
         session = nil
+        ahead = nil
         return file.take()
     }
 
@@ -234,9 +265,15 @@ final class SMB2StreamReadCursor: @unchecked Sendable {
                 file = handle
                 try handle.seek(offset: range.offset, from: .start)
             }
-            let length = handle.streamReadSize(at: range.offset)
-            let data = try range.read(upTo: length, using: handle.read(length:))?.data
-            if data == nil || range.offset == range.end { try? finish()?.close() }
+            let buffered = try ahead.take()?.consume(on: client)
+            let length = buffered?.count ?? handle.streamReadSize(at: range.offset)
+            let data = try range.read(upTo: length) { try buffered ?? handle.read(length: $0) }?.data
+            if data == nil || range.offset == range.end {
+                try? finish()?.close()
+            } else if handle.createEndOfFile != UInt64(range.offset) {
+                // Leave the growth probe at the original EOF to the next pull.
+                ahead = ReadAhead(file: handle, range: range, on: session)
+            }
             return data
         } catch {
             try? finish()?.close()

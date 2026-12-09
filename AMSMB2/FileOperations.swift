@@ -712,13 +712,11 @@ public class SMB2FileOperations: NSObject, @unchecked Sendable {
        - range: a standard Swift integer range (custom range expressions are rejected) that should be read, default value is whole file. e.g. `..<10` will read first ten bytes.
      - Returns: an async stream of `Data` object which contains file contents.
 
-     The stream is pull-driven: each chunk is read from the server only when the
-     consumer asks for the next element, so memory stays at one chunk no matter
-     how slow the consumer is or how large the file is. An error surfaced by a
-     failing read ends the iteration at that point (earlier chunks stay with the
-     consumer); each active pull belongs to its original session.
-     A graceful close can proceed while the consumer is idle, and the next pull
-     fails after the session closes. A stream abandoned mid-iteration
+     The first pull opens the file. While the consumer processes a chunk, the
+     stream can read one further chunk on its original session. A read error
+     is delivered by the pull for that chunk. A graceful close can finish
+     without waiting for the consumer to take a prefetched chunk. The next
+     pull fails after the session closes. A stream abandoned mid-iteration
      has its file handle closed asynchronously when the stream is released.
      */
     open func contents<R: RangeExpression>(

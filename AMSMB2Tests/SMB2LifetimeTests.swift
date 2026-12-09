@@ -385,6 +385,63 @@ final class SMB2LifetimeTests: XCTestCase {
         XCTAssertThrowsError(try client.resize("file", to: 5)) { XCTAssertEqual(($0 as? POSIXError)?.code, .EACCES) }
     }
 
+    func testStreamReadsOneChunkAheadAndCancellationDoesNotWaitForItsReply() async throws {
+        let (client, peer) = try makeClient()
+        defer { client.destroyContext(); _ = close(peer) }
+        let session = SMBSession(client: client, share: "test", encrypted: false, queue: .global())
+        let stream: AsyncThrowingStream<Data, any Error> = session.contents(atPath: "file", range: 0..<4)
+        @Sendable func pull() async throws -> Data? {
+            var iterator = stream.makeAsyncIterator()
+            return try await iterator.next()
+        }
+        func replyByte(at offset: UInt64, _ value: UInt8) throws {
+            let request = try receivePacket(peer)
+            XCTAssertEqual(request.number(at: 12, UInt16.self), UInt16(SMB2_READ.rawValue))
+            XCTAssertEqual(request.number(at: 72, UInt64.self), offset)
+            var body = Data(repeating: 0, count: 16)
+            body.put(UInt16(17), at: 0)
+            body[2] = 80
+            body.put(UInt32(1), at: 4)
+            body.append(value)
+            try sendReply(peer, to: request, body: body)
+        }
+
+        var socket = pollfd(fd: peer, events: Int16(POLLIN), revents: 0)
+        XCTAssertEqual(poll(&socket, 1, 50), 0, "Creating the stream must not open the file")
+        let first = Task { try await pull() }
+        let open = try receivePacket(peer)
+        XCTAssertEqual(open.number(at: 12, UInt16.self), UInt16(SMB2_CREATE.rawValue))
+        var opened = Data(repeating: 0, count: 88)
+        opened.put(UInt16(89), at: 0)
+        opened.put(UInt64(4), at: 48)
+        opened.replaceSubrange(64..<80, with: Data(repeating: 1, count: 16))
+        try sendReply(peer, to: open, body: opened)
+        try replyByte(at: 0, 11)
+        let firstByte = try await first.value
+        XCTAssertEqual(firstByte, Data([11]))
+        try replyByte(at: 1, 22) // No second pull yet.
+        XCTAssertEqual(poll(&socket, 1, 50), 0, "The third read needs another pull")
+        let secondByte = try await pull()
+        XCTAssertEqual(secondByte, Data([22]))
+
+        let third = try receivePacket(peer)
+        XCTAssertEqual(third.number(at: 12, UInt16.self), UInt16(SMB2_READ.rawValue))
+        XCTAssertEqual(third.number(at: 72, UInt64.self), 2)
+        let started = expectation(description: "Consumer waiting for prefetched data")
+        let waiting = Task {
+            started.fulfill()
+            return try await pull()
+        }
+        await fulfillment(of: [started], timeout: 2)
+        waiting.cancel()
+        do {
+            let cancelled = try await waiting.value
+            XCTAssertNil(cancelled)
+        } catch { XCTAssertTrue(error is CancellationError) }
+        // The native READ still has no reply. Forced close interrupts it.
+        try await session.close(gracefully: false)
+    }
+
     func testDownloadUsesDataOnlyOpenAndItsReportedLength() async throws {
         let (client, peer) = try makeClient()
         let session = SMBSession(client: client, share: "test", encrypted: false, queue: .global())
@@ -392,16 +449,10 @@ final class SMB2LifetimeTests: XCTestCase {
         defer { client.destroyContext(); try? FileManager.default.removeItem(at: url) }
         let server = Task.detached {
             defer { _ = close(peer) }
-            func reply(to request: Data, body: Data, status: UInt32 = 0) throws {
-                var header = response(for: request)
-                header.put(status, at: 8)
-                var length = UInt32(header.count + body.count).bigEndian
-                try sendAll(peer, withUnsafeBytes(of: &length) { Data($0) } + header + body)
-            }
             let open = try receivePacket(peer)
             XCTAssertEqual(open.number(at: 12, UInt16.self), UInt16(SMB2_CREATE.rawValue))
             guard open.number(at: 88, UInt32.self) == SMB2_FILE_READ_DATA else {
-                try reply(to: open, body: Data([9, 0, 0, 0, 0, 0, 0, 0]), status: UInt32(SMB2_STATUS_ACCESS_DENIED))
+                try sendReply(peer, to: open, body: Data([9, 0, 0, 0, 0, 0, 0, 0]), status: UInt32(SMB2_STATUS_ACCESS_DENIED))
                 return
             }
             var opened = Data(repeating: 0, count: 88)
@@ -409,7 +460,7 @@ final class SMB2LifetimeTests: XCTestCase {
             opened.put(UInt32(1), at: 4)
             opened.put(UInt64(4), at: 48) // EndofFile at OPEN
             opened.replaceSubrange(64..<80, with: Data(repeating: 1, count: 16))
-            try reply(to: open, body: opened)
+            try sendReply(peer, to: open, body: opened)
 
             // The underlying file has since grown. A short read must advance to the
             // remainder of the original four bytes without extending the transfer.
@@ -423,13 +474,13 @@ final class SMB2LifetimeTests: XCTestCase {
                 body[2] = 80
                 body.put(UInt32(2), at: 4)
                 body.append(contentsOf: "abcdef".utf8.dropFirst(offset).prefix(2))
-                try reply(to: read, body: body)
+                try sendReply(peer, to: read, body: body)
             }
             let closeRequest = try receivePacket(peer)
             XCTAssertEqual(closeRequest.number(at: 12, UInt16.self), UInt16(SMB2_CLOSE.rawValue))
             var closed = Data(repeating: 0, count: 60)
             closed.put(UInt16(60), at: 0)
-            try reply(to: closeRequest, body: closed)
+            try sendReply(peer, to: closeRequest, body: closed)
         }
         try await session.downloadItem(atPath: "backup", to: url) { _, total in
             XCTAssertEqual(total, 4)
@@ -963,6 +1014,13 @@ private func response(for request: Data) -> Data {
     header.put(UInt32(SMB2_FLAGS_SERVER_TO_REDIR), at: 16)
     header.put(UInt32(0), at: 20)
     return header
+}
+
+private func sendReply(_ fd: Int32, to request: Data, body: Data, status: UInt32 = 0) throws {
+    var header = response(for: request)
+    header.put(status, at: 8)
+    var length = UInt32(header.count + body.count).bigEndian
+    try sendAll(fd, withUnsafeBytes(of: &length) { Data($0) } + header + body)
 }
 
 private extension Data {
