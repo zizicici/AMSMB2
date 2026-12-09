@@ -118,10 +118,12 @@ struct SMB2CopyDirectory {
 extension SMB2CopyDirectory {
     static func copy(
         client: SMB2Client, fromPath path: String, toPath: String, recursive: Bool,
-        progress: SMB2FileOperations.ReadProgressHandler, serverSide: Bool
+        progress takeProgress: () throws -> SMB2FileOperations.ReadProgressHandler, serverSide: Bool
     ) throws {
         let handle = serverSide ? copyFile : copyContentsOfFile
-        guard try client.statWithLinkFallback(path).isDirectory else {
+        let isDirectory = try client.statWithLinkFallback(path).isDirectory
+        let progress = try takeProgress()
+        guard isDirectory else {
             _ = try handle(client, path, toPath, progress)
             return
         }

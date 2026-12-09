@@ -609,6 +609,7 @@ public class SMB2FileOperations: NSObject, @unchecked Sendable {
         completionHandler: @Sendable @escaping (_ result: Result<Data, any Error>) -> Void
     ) where R.Bound: FixedWidthInteger {
         let bounds = range == nil ? 0..<Int64.max : range?.int64Range
+        let progress = SMBTaskOperation.queuedInput(progress)
         with(completionHandler: completionHandler) { client in
             guard let range = bounds else { throw POSIXError(.EINVAL) }
             guard !range.isEmpty else {
@@ -670,9 +671,11 @@ public class SMB2FileOperations: NSObject, @unchecked Sendable {
         fetchedData: @Sendable @escaping (_ offset: Int64, _ total: Int64, _ data: Data) -> Bool,
         completionHandler: SimpleCompletionHandler
     ) {
+        let receive = SMBTaskOperation.queuedInput(fetchedData)
         with(completionHandler: completionHandler) { client in
             let file = try SMB2FileHandle(forReadingAtPath: path, on: client)
             defer { try? file.close() }
+            let fetchedData = try receive()
             let size = Int64(clamping: try file.fstat().smb2_size)
 
             var position = try file.seek(offset: offset, from: .start)
@@ -766,12 +769,9 @@ public class SMB2FileOperations: NSObject, @unchecked Sendable {
         data: DataType, toPath path: String, progress: WriteProgressHandler,
         completionHandler: SimpleCompletionHandler
     ) {
-        let data = (data as? Data) ?? Data(data)
+        let input = SMBTaskOperation.queuedInput((data: (data as? Data) ?? Data(data), progress: progress))
         with(completionHandler: completionHandler) { client in
-            try SMBFileTransfer.write(
-                client: client, data: data, toPath: path,
-                progress: progress
-            )
+            try SMBFileTransfer.write(client: client, input: input, toPath: path)
         }
     }
 
@@ -832,12 +832,9 @@ public class SMB2FileOperations: NSObject, @unchecked Sendable {
             }
             return
         }
-        let data = (data as? Data) ?? Data(data)
+        let input = SMBTaskOperation.queuedInput((data: (data as? Data) ?? Data(data), progress: progress))
         with(completionHandler: completionHandler) { client in
-            try SMBFileTransfer.write(
-                client: client, data: data, toPath: path,
-                offset: offset, progress: progress
-            )
+            try SMBFileTransfer.write(client: client, input: input, toPath: path, offset: offset)
         }
     }
 
@@ -908,6 +905,7 @@ public class SMB2FileOperations: NSObject, @unchecked Sendable {
         _ input: SMBUploadSource<S>, toPath path: String, chunkSize: Int,
         progress: WriteProgressHandler, completionHandler: SimpleCompletionHandler
     ) {
+        let progress = SMBTaskOperation.queuedInput(progress)
         with(completionHandler: completionHandler) { client in
             try client.cancellation.withHandler(for: ObjectIdentifier(input), onCancel: { input.cancel() }) {
                 let length = SMBFileTransfer.uploadChunkSize(chunkSize, client: client)
@@ -985,6 +983,7 @@ public class SMB2FileOperations: NSObject, @unchecked Sendable {
         atPath path: String, toPath: String, recursive: Bool,
         progress: ReadProgressHandler, completionHandler: SimpleCompletionHandler
     ) {
+        let progress = SMBTaskOperation.queuedInput(progress)
         with(completionHandler: completionHandler) { client in
             try SMB2CopyDirectory.copy(
                 client: client, fromPath: path, toPath: toPath, recursive: recursive,
@@ -1013,6 +1012,7 @@ public class SMB2FileOperations: NSObject, @unchecked Sendable {
         atPath path: String, toPath: String, recursive: Bool,
         progress: ReadProgressHandler, completionHandler: SimpleCompletionHandler
     ) {
+        let progress = SMBTaskOperation.queuedInput(progress)
         with(completionHandler: completionHandler) { client in
             try SMB2CopyDirectory.copy(
                 client: client, fromPath: path, toPath: toPath, recursive: recursive,
@@ -1090,6 +1090,7 @@ public class SMB2FileOperations: NSObject, @unchecked Sendable {
         at url: URL, toPath: String, overwrite: Bool, progress: WriteProgressHandler,
         completionHandler: SimpleCompletionHandler
     ) {
+        let progress = SMBTaskOperation.queuedInput(progress)
         with(completionHandler: completionHandler) { client in
             let url = try url.localFileURLForTransfer()
             guard try url.checkResourceIsReachable() else {
@@ -1193,6 +1194,7 @@ public class SMB2FileOperations: NSObject, @unchecked Sendable {
         atPath path: String, to url: URL, progress: ReadProgressHandler,
         completionHandler: SimpleCompletionHandler
     ) {
+        let progress = SMBTaskOperation.queuedInput(progress)
         with(completionHandler: completionHandler) { client in
             let url = try url.localFileURLForTransfer()
             try SMBFileTransfer.read(client: client, path: path, to: .file(url), progress: progress)

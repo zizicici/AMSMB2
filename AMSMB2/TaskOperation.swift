@@ -23,6 +23,39 @@ final class SMBTaskOperation: @unchecked Sendable {
         }
     }
 
+    // A queued worker can outlive its cancelled task while another request occupies the connection.
+    private final class Pending<Input: Sendable>: @unchecked Sendable {
+        private var input: Input?
+        init(_ input: Input) { self.input = input }
+        // Accessed only with the operation lock held.
+        func take() -> Input? {
+            defer { input = nil }
+            return input
+        }
+    }
+
+    static func queuedInput<Input: Sendable>(_ input: Input) -> @Sendable () throws -> Input {
+        guard let caller else { return { input } }
+        return caller.lock.withLock {
+            guard !caller.cancelled else { return { throw CancellationError() } }
+            guard case let .queued(finish) = caller.phase else { return { input } }
+            let pending = Pending(input)
+            // Only the worker owns the slot. Retiring a phase holds the lock.
+            caller.phase = .queued { [weak pending, lock = caller.lock] in
+                let discarded = lock.withLock { pending?.take() }
+                // A caller-provided Data deallocator may reenter the library.
+                withExtendedLifetime(discarded) {}
+                finish()
+            }
+            return {
+                try caller.lock.withLock {
+                    guard !caller.cancelled, let input = pending.take() else { throw CancellationError() }
+                    return input
+                }
+            }
+        }
+    }
+
     func check() throws {
         if lock.withLock({ cancelled }) { throw CancellationError() }
     }

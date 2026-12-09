@@ -153,6 +153,51 @@ final class SMB2LifetimeTests: XCTestCase {
         XCTAssertEqual(poll(&event, 1, 0), 0)
     }
 
+    func testCancellingQueuedWriteReleasesDataBeforeOwnerResumes() async throws {
+        let client = try SMB2Client()
+        let resumeOwner = DispatchSemaphore(value: 0)
+        client.enqueueNative { resumeOwner.wait() }
+        let transfers = DispatchQueue(label: "test.queuedWrite")
+        transfers.suspend()
+        defer {
+            transfers.resume()
+            resumeOwner.signal()
+        }
+        let lifetime = SMBSessionLifetime(client: client, share: "test", encrypted: false)
+        for streamed in [false, true] {
+            let queued = expectation(description: "write reached session admission")
+            let released = expectation(description: "cancelled write released its input")
+            let session = SMB2FileOperations(queue: transfers) {
+                queued.fulfill()
+                return lifetime
+            }
+            let upload = Task {
+                let size = 64 * 1024
+                let bytes = UnsafeMutableRawPointer.allocate(byteCount: size, alignment: 16)
+                bytes.initializeMemory(as: UInt8.self, repeating: 1, count: size)
+                let data = Data(bytesNoCopy: bytes, count: size, deallocator: .custom { bytes, _ in
+                    bytes.deallocate()
+                    released.fulfill()
+                })
+                let progress: SMB2FileOperations.WriteProgressHandler = { $0 <= Int64(data.count) }
+                if streamed {
+                    let chunks = AsyncStream<Data> { continuation in
+                        continuation.yield(data)
+                        continuation.finish()
+                    }
+                    try await session.write(stream: chunks, toPath: "cancelled", progress: progress)
+                } else {
+                    try await session.write(data: data, toPath: "cancelled", progress: progress)
+                }
+            }
+            await fulfillment(of: [queued], timeout: 2)
+            upload.cancel()
+            do { try await upload.value; XCTFail("Cancelled upload succeeded") }
+            catch { XCTAssertTrue(error is CancellationError) }
+            await fulfillment(of: [released], timeout: 2)
+        }
+    }
+
     func testGracefulCloseAfterForcedCloseCannotConfirmLogoff() async throws {
         let (client, peer) = try makeClient()
         defer { _ = close(peer) }
@@ -254,7 +299,7 @@ final class SMB2LifetimeTests: XCTestCase {
             }
         }
         defer { client.destroyContext(); wait(for: [finished], timeout: 5) }
-        try SMBFileTransfer.write(client: client, data: Data([7]), toPath: "existing", offset: 3, progress: nil)
+        try SMBFileTransfer.write(client: client, input: { (Data([7]), nil) }, toPath: "existing", offset: 3)
     }
 
     func testLostSessionCannotConfirmAFileClose() throws {

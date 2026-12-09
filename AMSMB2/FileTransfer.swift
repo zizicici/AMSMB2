@@ -3,10 +3,11 @@ import Foundation
 enum SMBFileTransfer {
     typealias ReadProgressHandler = SMB2FileOperations.ReadProgressHandler
     typealias WriteProgressHandler = SMB2FileOperations.WriteProgressHandler
+    typealias DataInput = (data: Data, progress: WriteProgressHandler)
 
     static func read(
         client: SMB2Client, path: String, range: Range<Int64> = 0..<Int64.max,
-        to destination: SMB2DownloadDestination, progress: ReadProgressHandler
+        to destination: SMB2DownloadDestination, progress: () throws -> ReadProgressHandler
     ) throws {
         let file = try SMB2FileHandle(forReadingAtPath: path, on: client)
         defer { try? file.close() }
@@ -18,36 +19,60 @@ enum SMBFileTransfer {
 
         if size > 0 { try file.seek(offset: range.lowerBound, from: .start) }
         try destination.copyContents(length: size, chunkSize: file.optimizedReadSize,
-                                     read: file.read(length:), progress: progress)
+                                     read: file.read(length:), progress: progress())
     }
 
     static func uploadChunkSize(_ requested: Int = 0, client: SMB2Client) -> Int {
         min(requested > 0 ? requested : SMB2FileHandle.optimizedWriteSize(on: client), 16 << 20)
     }
 
-    static func write(client: SMB2Client, data: Data, toPath: String, offset: Int64? = nil, progress: WriteProgressHandler) throws {
-        let length = Self.uploadChunkSize(client: client)
-        try write(client: client, toPath: toPath, offset: offset, progress: progress) { position in
-            data.dropFirst(Int(position)).prefix(length)
+    static func write(client: SMB2Client, input: () throws -> DataInput, toPath: String, offset: Int64? = nil) throws {
+        try withUploadFile(toPath, offset: offset, overwrite: false, on: client) { file in
+            // The bytes and any captures of the progress handler stay cancellable until OPEN.
+            let (data, progress) = try input()
+            let length = uploadChunkSize(client: client)
+            var first = data.prefix(length)
+            try write(to: file, offset: offset, overwrite: false, chunk: &first, progress: progress) { position in
+                data.dropFirst(Int(position)).prefix(length)
+            }
         }
     }
 
     static func write(
         client: SMB2Client, toPath: String, offset: Int64? = nil, overwrite: Bool = false,
-        progress: WriteProgressHandler, next: (UInt64) throws -> Data,
+        progress: () throws -> WriteProgressHandler, next: (UInt64) throws -> Data,
         atEnd: (UInt64) -> Bool = { _ in false }
     ) throws {
         // A first source error must leave an existing destination untouched.
-        var chunk = try next(0)
+        var first = try next(0)
+        try withUploadFile(toPath, offset: offset, overwrite: overwrite, on: client) { file in
+            try write(to: file, offset: offset, overwrite: overwrite, chunk: &first,
+                      progress: progress(), next: next, atEnd: atEnd)
+        }
+    }
+
+    private static func withUploadFile(
+        _ path: String, offset: Int64?, overwrite: Bool, on client: SMB2Client,
+        write: (SMB2FileHandle) throws -> Void
+    ) throws {
         let file: SMB2FileHandle
         if offset != nil {
-            file = try SMB2FileHandle(forWritingAtPath: toPath, on: client)
+            file = try SMB2FileHandle(forWritingAtPath: path, on: client)
         } else if overwrite {
-            file = try SMB2FileHandle(forWritingOrCreatingAtPath: toPath, on: client)
+            file = try SMB2FileHandle(forWritingOrCreatingAtPath: path, on: client)
         } else {
-            file = try SMB2FileHandle(forCreatingIfNotExistsAtPath: toPath, on: client)
+            file = try SMB2FileHandle(forCreatingIfNotExistsAtPath: path, on: client)
         }
         defer { try? file.close() }
+        try write(file)
+        try file.fsync()
+        try file.close(requireAcknowledgement: true)
+    }
+
+    private static func write(
+        to file: SMB2FileHandle, offset: Int64?, overwrite: Bool, chunk: inout Data,
+        progress: WriteProgressHandler, next: (UInt64) throws -> Data, atEnd: (UInt64) -> Bool = { _ in false }
+    ) throws {
         if let offset { try file.resize(to: UInt64(offset)) }
 
         var totalWritten: UInt64 = 0
@@ -66,8 +91,6 @@ enum SMBFileTransfer {
         if overwrite, complete {
             try file.resize(to: totalWritten)
         }
-        try file.fsync()
-        try file.close(requireAcknowledgement: true)
     }
 }
 
