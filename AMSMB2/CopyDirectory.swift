@@ -194,22 +194,18 @@ extension SMB2CopyDirectory {
         let size = Int64(clamping: try fileRead.fstat().smb2_size)
         let fileWrite = try SMB2FileHandle(forCreatingIfNotExistsAtPath: toPath, on: client)
         defer { try? fileWrite.close() }
-        let chunkSize = Int64(fileRead.optimizedReadSize)
+        let chunkSize = fileRead.optimizedReadSize
+        var range = SMBTransferRange(end: size)
         var cancelled = false
-        var written: Int64 = 0
-        while written < size {
-            let data = try fileRead.read(length: Int(min(chunkSize, size - written)))
-            guard !data.isEmpty else {
-                throw POSIXError(.ioError, description: "The remote file ended before its reported size.")
-            }
-            written += Int64(try fileWrite.write(toAbsoluteOffset: UInt64(written), data: data))
-            if progress?(written, size) == false {
+        while let chunk = try range.read(upTo: chunkSize, requireFullLength: true, using: fileRead.read(length:)) {
+            _ = try fileWrite.write(toAbsoluteOffset: UInt64(chunk.offset), data: chunk.data)
+            if progress?(range.offset, size) == false {
                 cancelled = true
                 break
             }
         }
         try fileWrite.fsync()
         try fileWrite.close(requireAcknowledgement: true)
-        return cancelled ? nil : written
+        return cancelled ? nil : range.offset
     }
 }

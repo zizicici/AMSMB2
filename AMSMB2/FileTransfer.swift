@@ -1,5 +1,33 @@
 import Foundation
 
+/// Tracks the byte range reported at OPEN across short reads and progress callbacks.
+struct SMBTransferRange {
+    var offset: Int64 = 0
+    let end: Int64
+
+    func nextLength(upTo limit: Int) -> Int {
+        guard offset < end else { return 0 }
+        return Int(min(end - offset, Int64(limit)))
+    }
+
+    mutating func read(upTo limit: Int, requireFullLength: Bool = false, using read: (Int) throws -> Data)
+        throws -> (offset: Int64, data: Data)?
+    {
+        let length = nextLength(upTo: limit)
+        guard length > 0 else { return nil }
+        let data = try read(length)
+        guard !data.isEmpty else {
+            if requireFullLength {
+                throw POSIXError(.ioError, description: "The remote file ended before its reported size.")
+            }
+            return nil
+        }
+        let start = offset
+        offset += Int64(data.count)
+        return (start, data)
+    }
+}
+
 enum SMBFileTransfer {
     typealias ReadProgressHandler = SMB2FileOperations.ReadProgressHandler
     typealias WriteProgressHandler = SMB2FileOperations.WriteProgressHandler

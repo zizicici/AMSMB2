@@ -672,12 +672,10 @@ public class SMB2FileOperations: NSObject, @unchecked Sendable {
             let fetchedData = try receive()
             let size = Int64(clamping: try file.fstat().smb2_size)
 
-            var position = try file.seek(offset: offset, from: .start)
-            let chunkSize = Int64(file.optimizedReadSize)
-            while position < size {
-                let data = try file.read(length: Int(min(chunkSize, size - position)))
-                guard !data.isEmpty, fetchedData(position, size, data) else { break }
-                position += Int64(data.count)
+            var range = SMBTransferRange(offset: try file.seek(offset: offset, from: .start), end: size)
+            let chunkSize = file.optimizedReadSize
+            while let chunk = try range.read(upTo: chunkSize, using: file.read(length:)) {
+                if !fetchedData(chunk.offset, size, chunk.data) { break }
             }
         }
     }
