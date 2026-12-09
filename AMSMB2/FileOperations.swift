@@ -288,7 +288,7 @@ public class SMB2FileOperations: NSObject, @unchecked Sendable {
                 // of clobbering flags the dictionary does not mention.
                 var word = SMB2FileHandle.Attributes()
                 if !mentioned.isEmpty {
-                    let current = SMB2FileHandle.Attributes(rawValue: try file.fstat().smb2_attributes)
+                    let current = try file.createAttributes ?? SMB2FileHandle.Attributes(rawValue: file.fstat().smb2_attributes)
                     word = current.subtracting(mentioned.union(.normal)).union(enabled)
                     if word.isEmpty { word = .normal }
                 }
