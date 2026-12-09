@@ -257,12 +257,12 @@ class SMB2ManagerTests: XCTestCase, @unchecked Sendable {
         let smb = SMB2Manager(url: server, credential: credential)!
         try await smb.connectShare(name: share, encrypted: encrypted)
         let fsAttributes = try await smb.attributesOfFileSystem(forPath: "/")
-        XCTAssertFalse(fsAttributes.isEmpty)
-        XCTAssertGreaterThanOrEqual(fsAttributes[.systemSize] as! Int64, 0)
-        XCTAssertGreaterThanOrEqual(fsAttributes[.systemFreeSize] as! Int64, 0)
-        XCTAssertGreaterThanOrEqual(
-            fsAttributes[.systemSize] as! Int64, fsAttributes[.systemFreeSize] as! Int64
-        )
+        let capacity = try XCTUnwrap(fsAttributes[.systemSize] as? UInt64)
+        let available = try XCTUnwrap(fsAttributes[.systemFreeSize] as? UInt64)
+        XCTAssertGreaterThanOrEqual(capacity, available)
+        XCTAssertNil(fsAttributes[.systemNumber])
+        XCTAssertNil(fsAttributes[.systemNodes])
+        XCTAssertNil(fsAttributes[.systemFreeNodes])
     }
     
     func testFileAttributes() async throws {

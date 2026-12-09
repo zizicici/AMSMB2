@@ -54,6 +54,17 @@ final class SMB2FileStatTests: XCTestCase {
         }
     }
 
+    func testDirectoryMetadataOmitsUnknownFileIdentifiersAndLinkCounts() {
+        var stat = smb2_stat_64()
+        var values: [URLResourceKey: any Sendable] = [:]
+        stat.populateResourceValue(&values)
+        XCTAssertNil(values[.documentIdentifierKey])
+        XCTAssertNil(values[.linkCountKey])
+        stat.smb2_ino = 42
+        stat.populateResourceValue(&values)
+        XCTAssertEqual(values[.documentIdentifierKey] as? NSNumber, 42)
+    }
+
     func testRemovalIdentityDetectsAChangedBirthTimeWithAReusedOrMissingFileNumber() {
         var listed = smb2_stat_64()
         listed.smb2_type = UInt32(SMB2_TYPE_FILE)
@@ -144,22 +155,25 @@ final class SMB2FileStatTests: XCTestCase {
 
     func testReparsePointsPreserveLinkAndSpecialFileTypes() throws {
         let attributes = UInt32(SMB2_FILE_ATTRIBUTE_REPARSE_POINT)
-        let cases: [(UInt32, UInt32)] = [
-            (UInt32(SMB2_REPARSE_TAG_SYMLINK), UInt32(SMB2_TYPE_LINK)),
-            (UInt32(SMB2_REPARSE_TAG_MOUNT_POINT), UInt32(SMB2_TYPE_LINK)),
-            (UInt32(SMB2_REPARSE_TAG_LX_SYMLINK), UInt32(SMB2_TYPE_LINK)),
-            (UInt32(SMB2_REPARSE_TAG_LX_FIFO), UInt32(SMB2_TYPE_FIFO)),
-            (UInt32(SMB2_REPARSE_TAG_LX_CHR), UInt32(SMB2_TYPE_CHARDEV)),
-            (UInt32(SMB2_REPARSE_TAG_LX_BLK), UInt32(SMB2_TYPE_BLOCKDEV)),
-            (UInt32(SMB2_REPARSE_TAG_AF_UNIX), UInt32(SMB2_TYPE_SOCKET)),
-            (0xA000_FFFE, UInt32(SMB2_TYPE_LINK)), // Unknown name-surrogate tag.
-            (0x8000_FFFE, UInt32(SMB2_TYPE_FILE)), // Unknown ordinary reparse tag.
+        let cases: [(UInt32, UInt32, URLFileResourceType)] = [
+            (UInt32(SMB2_REPARSE_TAG_SYMLINK), UInt32(SMB2_TYPE_LINK), .symbolicLink),
+            (UInt32(SMB2_REPARSE_TAG_MOUNT_POINT), UInt32(SMB2_TYPE_LINK), .symbolicLink),
+            (UInt32(SMB2_REPARSE_TAG_LX_SYMLINK), UInt32(SMB2_TYPE_LINK), .symbolicLink),
+            (UInt32(SMB2_REPARSE_TAG_LX_FIFO), UInt32(SMB2_TYPE_FIFO), .namedPipe),
+            (UInt32(SMB2_REPARSE_TAG_LX_CHR), UInt32(SMB2_TYPE_CHARDEV), .characterSpecial),
+            (UInt32(SMB2_REPARSE_TAG_LX_BLK), UInt32(SMB2_TYPE_BLOCKDEV), .blockSpecial),
+            (UInt32(SMB2_REPARSE_TAG_AF_UNIX), UInt32(SMB2_TYPE_SOCKET), .socket),
+            (0xA000_FFFE, UInt32(SMB2_TYPE_LINK), .symbolicLink), // Unknown name-surrogate tag.
+            (0x8000_FFFE, UInt32(SMB2_TYPE_FILE), .regular), // Unknown ordinary reparse tag.
         ]
-        for (tag, type) in cases {
+        for (tag, type, resourceType) in cases {
             try withStatPeer(replies: [tagReply(tag), .all(attributes: attributes)]) { file in
                 let stat = try file.fstat()
                 XCTAssertEqual(stat.smb2_type, type, "Reparse tag: \(String(tag, radix: 16))")
                 XCTAssertEqual(stat.smb2_reparse_tag, tag)
+                var values: [URLResourceKey: any Sendable] = [:]
+                stat.populateResourceValue(&values)
+                XCTAssertEqual(values.fileResourceType, resourceType)
             }
         }
         let directory = attributes | UInt32(SMB2_FILE_ATTRIBUTE_DIRECTORY)

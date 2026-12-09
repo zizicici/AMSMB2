@@ -682,6 +682,10 @@ extension smb2_stat_64 {
         static let file = Self(rawValue: SMB2_TYPE_FILE)
         static let directory = Self(rawValue: SMB2_TYPE_DIRECTORY)
         static let link = Self(rawValue: SMB2_TYPE_LINK)
+        static let namedPipe = Self(rawValue: SMB2_TYPE_FIFO)
+        static let characterSpecial = Self(rawValue: SMB2_TYPE_CHARDEV)
+        static let blockSpecial = Self(rawValue: SMB2_TYPE_BLOCKDEV)
+        static let socket = Self(rawValue: SMB2_TYPE_SOCKET)
         
         var urlResourceType: URLFileResourceType {
             switch self {
@@ -691,6 +695,14 @@ extension smb2_stat_64 {
                 .regular
             case .link:
                 .symbolicLink
+            case .namedPipe:
+                .namedPipe
+            case .characterSpecial:
+                .characterSpecial
+            case .blockSpecial:
+                .blockSpecial
+            case .socket:
+                .socket
             default:
                 .unknown
             }
@@ -708,8 +720,7 @@ extension smb2_stat_64 {
     func populateResourceValue(_ dic: inout [URLResourceKey: any Sendable]) {
         dic.reserveCapacity(11 + dic.count)
         dic[.fileSizeKey] = NSNumber(value: smb2_size)
-        dic[.linkCountKey] = NSNumber(value: smb2_nlink)
-        dic[.documentIdentifierKey] = NSNumber(value: smb2_ino)
+        if smb2_ino != 0 { dic[.documentIdentifierKey] = NSNumber(value: smb2_ino) }
         dic[.fileResourceTypeKey] = resourceType.urlResourceType
         dic[.isDirectoryKey] = NSNumber(value: resourceType == .directory)
         dic[.isRegularFileKey] = NSNumber(value: resourceType == .file)

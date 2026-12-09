@@ -149,23 +149,17 @@ public class SMB2FileOperations: NSObject, @unchecked Sendable {
         completionHandler: @Sendable @escaping (_ result: Result<[FileAttributeKey: any Sendable], any Error>) -> Void
     ) {
         with(onNativeOwner: true, completionHandler: completionHandler) { client in
-            // This exactly matches implementation of Swift Foundation.
             let stat = try client.statvfs(path)
             var result = [FileAttributeKey: any Sendable]()
+            // FileFsFullSizeInformation supplies capacity and available space.
             let blockSize = UInt64(stat.f_bsize)
-            // NSNumber allows to cast to any number type, but it is unsafe to cast to types with lower bitwidth
-            result[.systemNumber] = NSNumber(value: stat.f_fsid)
-            // A defective server can report f_bsize == 0 or absurd counts;
-            // guard the divisions and multiplications (overflow would trap).
             if blockSize > 0,
-                stat.f_blocks < UInt64.max / blockSize,
-                stat.f_bavail < UInt64.max / blockSize
+                stat.f_blocks <= UInt64.max / blockSize,
+                stat.f_bavail <= UInt64.max / blockSize
             {
                 result[.systemSize] = NSNumber(value: blockSize * stat.f_blocks)
                 result[.systemFreeSize] = NSNumber(value: blockSize * stat.f_bavail)
             }
-            result[.systemNodes] = NSNumber(value: stat.f_files)
-            result[.systemFreeNodes] = NSNumber(value: stat.f_ffree)
             return result
         }
     }
@@ -198,7 +192,8 @@ public class SMB2FileOperations: NSObject, @unchecked Sendable {
     ) {
         with(onNativeOwner: true, completionHandler: completionHandler) { client in
             let stat = try client.statWithLinkFallback(path)
-            var result = [URLResourceKey: any Sendable]()
+            // FileAllInformation reports a link count. Directory enumeration has no such field.
+            var result: [URLResourceKey: any Sendable] = [.linkCountKey: NSNumber(value: stat.smb2_nlink)]
             let fullPath = path.trimmedPath
             let (_, fileName) = fullPath.pathComponents
             result[.nameKey] = fileName
