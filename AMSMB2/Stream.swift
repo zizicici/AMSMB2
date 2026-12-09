@@ -235,7 +235,7 @@ final class SMBUploadSource<Seq>: @unchecked Sendable where Seq: AsyncSequence, 
                              remaining: inout Seq.Element.SubSequence?) -> Offer {
         let end = bytes.index(bytes.startIndex, offsetBy: length, limitedBy: bytes.endIndex) ?? bytes.endIndex
         remaining = end == bytes.endIndex ? nil : bytes[end...]
-        return offer(Data(bytes[..<end]))
+        return offer(bytes[..<end].contiguousSnapshot())
     }
 
     private func prefetchData(_ makeIterator: @escaping @Sendable () -> Seq.AsyncIterator,

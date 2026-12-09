@@ -263,6 +263,21 @@ extension Data {
     }
 }
 
+extension DataProtocol {
+    /// Copies contiguous regions in bulk, avoiding byte-by-byte iteration of segmented data.
+    func contiguousSnapshot() -> Data {
+        if let data = self as? Data { return data }
+        var data = Data(capacity: count)
+        for region in regions {
+            region.withUnsafeBytes { bytes in
+                guard let start = bytes.bindMemory(to: UInt8.self).baseAddress, !bytes.isEmpty else { return }
+                data.append(start, count: bytes.count)
+            }
+        }
+        return data
+    }
+}
+
 extension CharacterSet {
     static let pathSeparator = CharacterSet(charactersIn: "/\\")
 }

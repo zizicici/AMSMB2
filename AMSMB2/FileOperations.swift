@@ -726,7 +726,7 @@ public class SMB2FileOperations: NSObject, @unchecked Sendable {
         data: DataType, toPath path: String, progress: WriteProgressHandler,
         completionHandler: SimpleCompletionHandler
     ) {
-        let input = SMBTaskOperation.queuedInput((data: (data as? Data) ?? Data(data), progress: progress))
+        let input = SMBTaskOperation.queuedInput((data: data.contiguousSnapshot(), progress: progress))
         with(completionHandler: completionHandler) { client in
             try SMBFileTransfer.write(client: client, input: input, toPath: path)
         }
@@ -789,7 +789,7 @@ public class SMB2FileOperations: NSObject, @unchecked Sendable {
             }
             return
         }
-        let input = SMBTaskOperation.queuedInput((data: (data as? Data) ?? Data(data), progress: progress))
+        let input = SMBTaskOperation.queuedInput((data: data.contiguousSnapshot(), progress: progress))
         with(completionHandler: completionHandler) { client in
             try SMBFileTransfer.write(client: client, input: input, toPath: path, offset: offset)
         }
