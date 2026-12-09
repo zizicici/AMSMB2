@@ -25,7 +25,7 @@ public final class SMBSession: SMB2FileOperations, @unchecked Sendable {
         case open, draining, aborting, closed((any Error)?)
     }
     private var phase: Phase = .open
-    private var waiters: [(graceful: Bool, finish: @Sendable ((any Error)?) -> Void)] = []
+    private var waiters = [CheckedContinuation<(any Error)?, Never>]()
 
     init(client: SMB2Client, share: String, encrypted: Bool, queue: DispatchQueue) {
         self.client = client
@@ -42,19 +42,22 @@ public final class SMBSession: SMB2FileOperations, @unchecked Sendable {
     }
 
     func close(gracefully: Bool, allowAlreadyClosed: Bool) async throws {
-        try await withCheckedThrowingContinuation { continuation in
-            close(gracefully: gracefully, allowAlreadyClosed: allowAlreadyClosed, finish: asyncHandler(continuation))
+        let error = await withCheckedContinuation { waiter in
+            startClose(gracefully: gracefully, allowAlreadyClosed: allowAlreadyClosed, waiter: waiter)
         }
+        if gracefully, let error { throw error }
     }
 
-    private func close(gracefully: Bool, allowAlreadyClosed: Bool, finish: @escaping @Sendable ((any Error)?) -> Void) {
+    private func startClose(
+        gracefully: Bool, allowAlreadyClosed: Bool, waiter: CheckedContinuation<(any Error)?, Never>
+    ) {
         lock.lock()
         if case let .closed(error) = phase {
             lock.unlock()
-            finish(gracefully ? error : nil)
+            waiter.resume(returning: error)
             return
         }
-        waiters.append((gracefully, finish))
+        waiters.append(waiter)
         switch (phase, gracefully) {
         case (.open, true):
             phase = .draining
@@ -69,14 +72,17 @@ public final class SMBSession: SMB2FileOperations, @unchecked Sendable {
         case (.open, false), (.draining, false):
             phase = .aborting
             lock.unlock()
-            client.cancellation.cancel(on: .global())
-            DispatchQueue.global().async { [self] in
-                client.destroyContext()
-                complete(error: nil, forced: true)
+            client.cancellation.cancel(on: .global()).notify(queue: .global()) { [self] in
+                finishForcedClose()
             }
         default:
             lock.unlock()
         }
+    }
+
+    // The transport owner has completed native destruction for this session.
+    func finishForcedClose() {
+        complete(error: nil, forced: true)
     }
 
     private func complete(error: (any Error)?, forced: Bool) {
@@ -95,7 +101,7 @@ public final class SMBSession: SMB2FileOperations, @unchecked Sendable {
         waiters.removeAll()
         lock.unlock()
         for waiter in pending {
-            waiter.finish(waiter.graceful ? gracefulError : nil)
+            waiter.resume(returning: gracefulError)
         }
     }
 }

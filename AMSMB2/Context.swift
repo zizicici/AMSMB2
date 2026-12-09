@@ -49,59 +49,54 @@ final class SMB2Client: @unchecked Sendable {
 
     final class Cancellation: @unchecked Sendable {
         private let lock = NSLock()
-        // nil after retirement. Readers may already be blocked waiting for a producer.
-        private var handlers: [ObjectIdentifier: @Sendable () -> Void]? = [:]
+        private var retired = false
+        private var handlers: [ObjectIdentifier: @Sendable () -> Void] = [:]
 
         // A forced manager disconnect also owns clients still negotiating or serving IPC$.
         private let transportsClosed = DispatchGroup()
-        private var openTransports: Set<ObjectIdentifier> = []
 
         @discardableResult
         func cancel(on queue: DispatchQueue) -> DispatchGroup {
-            let pending = lock.withLock {
-                let pending = handlers
-                handlers = nil
-                return pending
+            let pending: [ObjectIdentifier: @Sendable () -> Void] = lock.withLock {
+                guard !retired else { return [:] }
+                retired = true
+                return handlers
             }
-            if let pending {
-                for stop in pending.values { queue.async(execute: stop) }
-            }
+            for stop in pending.values { queue.async(execute: stop) }
             return transportsClosed
         }
 
         func check() throws {
-            if lock.withLock({ handlers == nil }) { throw POSIXError(.ECANCELED) }
+            if lock.withLock({ retired }) { throw POSIXError(.ECANCELED) }
         }
 
         func register(_ id: ObjectIdentifier, onCancel: @escaping @Sendable () -> Void) throws {
             try lock.withLock {
-                guard handlers != nil else { throw POSIXError(.ECANCELED) }
-                handlers?[id] = onCancel
+                guard !retired else { throw POSIXError(.ECANCELED) }
+                handlers[id] = onCancel
             }
         }
 
         func registerTransport(_ client: SMB2Client) throws {
             try lock.withLock {
-                guard handlers != nil else { throw POSIXError(.ECANCELED) }
+                guard !retired else { throw POSIXError(.ECANCELED) }
                 let id = ObjectIdentifier(client)
-                openTransports.insert(id)
                 transportsClosed.enter()
-                handlers?[id] = { [weak client] in client?.destroyContext() }
+                handlers[id] = { [weak client] in client?.destroyContext() }
             }
         }
 
         func unregisterTransport(_ client: SMB2Client) {
             lock.withLock {
                 let id = ObjectIdentifier(client)
-                handlers?.removeValue(forKey: id)
                 // A weak cancellation handler can run after deinit starts, while
                 // teardown is still queued. Only the native owner confirms closure.
-                if openTransports.remove(id) != nil { transportsClosed.leave() }
+                if handlers.removeValue(forKey: id) != nil { transportsClosed.leave() }
             }
         }
 
         func unregister(_ id: ObjectIdentifier) {
-            _ = lock.withLock { handlers?.removeValue(forKey: id) }
+            _ = lock.withLock { handlers.removeValue(forKey: id) }
         }
 
         func withHandler(for id: ObjectIdentifier, onCancel: @escaping @Sendable () -> Void,

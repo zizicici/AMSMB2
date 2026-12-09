@@ -447,9 +447,9 @@ public class SMB2Manager: SMB2FileOperations, NSSecureCoding, Codable, NSCopying
                 for group in transportGroups {
                     await withCheckedContinuation { continuation in group.notify(queue: q) { continuation.resume() } }
                 }
-                for session in sessions { try? await session.close(gracefully: false) }
+                for session in sessions { session.finishForcedClose() }
                 for old in pending {
-                    for session in old.sessions { try? await session.close(gracefully: false) }
+                    for session in old.sessions { session.finishForcedClose() }
                     old.finish(POSIXError(.ECANCELED))
                 }
                 // Wait for preceding teardowns, independently of retired local I/O.
