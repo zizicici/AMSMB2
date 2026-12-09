@@ -44,6 +44,22 @@ extension SMB2Client {
             smb2_echo_async(context, SMB2Client.generic_handler, cbPtr)
         }
     }
+
+    func verifyTree(share: String) throws {
+        // IPC$ has no directory root. Check its srvsvc pipe instead.
+        let path = share.lowercased() == "ipc$" ? "srvsvc" : ""
+        let file: SMB2FileHandle
+        do {
+            // ECHO only verifies the transport. An OPEN checks the tree
+            // without requesting data access, directory listing, or metadata.
+            file = try SMB2FileHandle(path: path, desiredAccess: [], shareAccess: [.read, .write, .delete],
+                                      createDisposition: .open, on: self)
+        } catch POSIXError.EACCES {
+            // Servers check the tree before evaluating the object's ACL.
+            return
+        }
+        try file.close(requireAcknowledgement: true)
+    }
 }
 
 // MARK: DCE-RPC

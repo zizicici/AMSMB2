@@ -183,7 +183,9 @@ read stream).
 - One serial owner submits and services native requests per context. The interrupt
   descriptor wakes a pending poll for forced teardown. Local I/O, user progress
   and completion handlers run outside the owner. The compatibility manager
-  checks a cached connection with ECHO and publishes new shares after TREE_CONNECT.
+  checks a cached tree with an OPEN requesting no access rights and confirms CLOSE
+  if the OPEN succeeds. It opens the share root, or the srvsvc pipe on IPC$.
+  A fresh connection is published after TREE_CONNECT.
 - `uploadItem` surfaces a CocoaError for unreachable sources.
 - C build surface: the CMake and SwiftPM shared libraries export the
   ARMv8 internals (like their other ~430 internal exports; autotools

@@ -353,12 +353,12 @@ public class SMB2Manager: SMB2FileOperations, NSSecureCoding, Codable, NSCopying
         perform(onConnectQueue: true, { requests in
             let state = try self.currentSession(for: requests)
             if let state, state.encrypted == encrypted, state.share.utf8.elementsEqual(name.utf8) {
-                // A cached transport may have gone idle. A fresh TREE_CONNECT already confirms the share.
-                let answered = (try? state.client.echo()) != nil
-                // The ECHO uses a published client shared by other file operations.
+                // A fresh TREE_CONNECT already confirms the share. Reusing it
+                // requires checking the tree on the published transport.
+                let verified = (try? state.client.verifyTree(share: name)) != nil
                 try SMBTaskOperation.current?.check()
-                if answered {
-                    // A disconnect can retire this generation while ECHO is in flight.
+                if verified {
+                    // A disconnect can retire this generation during verification.
                     _ = try self.currentSession(for: requests)
                     return
                 }

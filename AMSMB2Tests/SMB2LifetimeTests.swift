@@ -96,6 +96,68 @@ final class SMB2LifetimeTests: XCTestCase {
         wait(for: [closed, finished], timeout: 2)
     }
 
+    func testTreeProbeChecksShareWithoutListingOrMetadataAccess() throws {
+        let probes: [(share: String, path: String, status: UInt32)] = [
+            ("disk", "", UInt32(SMB2_STATUS_SUCCESS)),
+            ("disk", "", UInt32(SMB2_STATUS_ACCESS_DENIED)),
+            ("disk", "", UInt32(SMB2_STATUS_NETWORK_NAME_DELETED)),
+            ("ipc$", "srvsvc", UInt32(SMB2_STATUS_SUCCESS)),
+        ]
+        for (share, path, status) in probes {
+            let (client, peer) = try makeClient()
+            let finished = expectation(description: "tree probe replied")
+            DispatchQueue.global().async {
+                defer { finished.fulfill() }
+                func send(_ packet: Data) throws {
+                    var length = UInt32(packet.count).bigEndian
+                    try sendAll(peer, withUnsafeBytes(of: &length) { Data($0) } + packet)
+                }
+                do {
+                    let open = try receivePacket(peer)
+                    XCTAssertEqual(open.number(at: 12, UInt16.self), UInt16(SMB2_CREATE.rawValue))
+                    XCTAssertEqual(open.number(at: 88, UInt32.self), 0, "DesiredAccess")
+                    XCTAssertEqual(open.number(at: 96, UInt32.self),
+                                   UInt32(SMB2_FILE_SHARE_READ | SMB2_FILE_SHARE_WRITE | SMB2_FILE_SHARE_DELETE))
+                    XCTAssertEqual(open.number(at: 100, UInt32.self), UInt32(SMB2_FILE_OPEN))
+                    let nameLength = Int(open.number(at: 110, UInt16.self))
+                    XCTAssertEqual(nameLength, path.utf16.count * 2)
+                    if nameLength != 0 {
+                        let nameOffset = Int(open.number(at: 108, UInt16.self))
+                        let name = open.dropFirst(nameOffset).prefix(nameLength)
+                        XCTAssertEqual(String(data: name, encoding: .utf16LittleEndian), path)
+                    }
+                    var header = response(for: open)
+                    header.put(status, at: 8)
+                    guard status == SMB2_STATUS_SUCCESS else {
+                        try send(header + Data([9, 0, 0, 0, 0, 0, 0, 0]))
+                        return
+                    }
+                    let fileID = Data((1...16).map(UInt8.init))
+                    var created = Data(repeating: 0, count: 88)
+                    created.put(UInt16(89), at: 0)
+                    created.replaceSubrange(64..<80, with: fileID)
+                    try send(header + created)
+                    let close = try receivePacket(peer)
+                    XCTAssertEqual(close.number(at: 12, UInt16.self), UInt16(SMB2_CLOSE.rawValue))
+                    XCTAssertEqual(close[72..<88], fileID)
+                    var closed = Data(repeating: 0, count: 60)
+                    closed.put(UInt16(60), at: 0)
+                    try send(response(for: close) + closed)
+                } catch { XCTFail("Tree probe peer: \(error)") }
+            }
+            if status == SMB2_STATUS_NETWORK_NAME_DELETED {
+                XCTAssertThrowsError(try client.verifyTree(share: share))
+                XCTAssertFalse(client.isActive)
+            } else {
+                XCTAssertNoThrow(try client.verifyTree(share: share))
+                XCTAssertTrue(client.isActive)
+            }
+            client.destroyContext()
+            wait(for: [finished], timeout: 5)
+            _ = close(peer)
+        }
+    }
+
     func testConnectionLossWakesOnlyUploadsOnTheLostTransport() async throws {
         let generation = SMB2Client.Cancellation()
         let (lost, peer) = try makeClient(cancellation: generation)
