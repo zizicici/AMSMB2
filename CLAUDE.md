@@ -23,7 +23,7 @@ swift test --filter SMB2ManagerTests/testName
 # AddressSanitizer regression guard (see Dependencies/FORK.md)
 make asan-test
 
-# Linux testing via Docker (self-contained image, swift:6.1)
+# Linux testing via Docker (self-contained image, swift:6.2)
 make cleanlinuxtest
 ```
 

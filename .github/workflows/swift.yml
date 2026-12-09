@@ -33,7 +33,7 @@ jobs:
     name: Build and test (Linux)
     runs-on: ubuntu-latest
     # Same image as the Dockerfile / 'make cleanlinuxtest'.
-    container: swift:6.1
+    container: swift:6.2
     steps:
     - uses: actions/checkout@v4
       with:

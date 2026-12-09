@@ -172,7 +172,7 @@ final class SMB2RegressionTests: XCTestCase {
         XCTAssertEqual(received, expected)
     }
 
-    func test_AsyncInputStreamReadWaitsForFirstChunk() {
+    func testUploadSourceReadWaitsForFirstChunk() {
         let base = AsyncStream<Data> { continuation in
             Task {
                 try? await Task.sleep(nanoseconds: 300_000_000)
@@ -180,22 +180,21 @@ final class SMB2RegressionTests: XCTestCase {
                 continuation.finish()
             }
         }
-        let stream = AsyncInputStream(stream: base)
+        let stream = SMBUploadSource(stream: base)
         stream.open()
         // Read on a bounded expectation: a regression to "never wake up"
         // must fail the test, not hang the suite.
         let readDone = expectation(description: "read returned")
-        let result = ManagedAtomic(-99)
         DispatchQueue.global().async {
             defer { readDone.fulfill() }
-            var buffer = [UInt8](repeating: 0, count: 16)
-            let count = stream.read(&buffer, maxLength: buffer.count)
-            XCTAssertEqual(count, 3)
-            XCTAssertEqual(Array(buffer.prefix(3)), [1, 2, 3])
-            result.store(stream.read(&buffer, maxLength: buffer.count), ordering: .relaxed)
+            do {
+                let first = try stream.next(upTo: 16)
+                XCTAssertEqual(first, Data([1, 2, 3]))
+                let end = try stream.next(upTo: 16)
+                XCTAssertTrue(end.isEmpty)
+            } catch { XCTFail("Unexpected read error: \(error)") }
         }
         wait(for: [readDone], timeout: 5)
-        XCTAssertEqual(result.load(ordering: .relaxed), 0, "real EOF after the producer finished")
     }
 
     func test_AsyncInputStreamDoesNotSignalEOFWhileProducerYields() {
@@ -252,7 +251,7 @@ final class SMB2RegressionTests: XCTestCase {
         XCTAssertNotNil(stream.streamError)
     }
 
-    func test_AsyncInputStreamAcceptsOversizedChunk() {
+    func testUploadSourceAcceptsOversizedChunk() {
         // A single element larger than the prefetch high-water mark must not
         // deadlock the stream waiting for space that can never free up.
         let oversized = 5 << 20
@@ -267,7 +266,7 @@ final class SMB2RegressionTests: XCTestCase {
             nextPull.signal()
             return nil
         })
-        let stream = AsyncInputStream(stream: base)
+        let stream = SMBUploadSource(stream: base)
         stream.open()
         let released = DispatchSemaphore(value: 0)
         do {
@@ -287,15 +286,14 @@ final class SMB2RegressionTests: XCTestCase {
                 stream.close() // stop the prefetch task on failure paths too
                 finished.fulfill()
             }
-            var buffer = [UInt8](repeating: 0, count: 64 * 1024)
-            let initial = stream.read(&buffer, maxLength: 1)
+            let initial = (try? stream.next(upTo: 1).count) ?? -1
             XCTAssertEqual(initial, 1)
             XCTAssertEqual(released.wait(timeout: .now()), .timedOut)
             XCTAssertEqual(nextPull.wait(timeout: .now() + 0.15), .timedOut,
                            "Do not pull another element while the oversized allocation is resident")
             var total = initial
             while true {
-                let count = stream.read(&buffer, maxLength: buffer.count)
+                let count = (try? stream.next(upTo: 64 * 1024).count) ?? -1
                 if count <= 0 {
                     XCTAssertEqual(count, 0, "expected EOF, got an error")
                     break
@@ -323,17 +321,16 @@ final class SMB2RegressionTests: XCTestCase {
         }
     }
 
-    func test_AsyncInputStreamCloseInterruptsBlockedRead() {
+    func testUploadSourceCloseInterruptsBlockedRead() {
         let base = AsyncStream<Data> { continuation in
             // Never yields, never finishes.
         }
-        let stream = AsyncInputStream(stream: base)
+        let stream = SMBUploadSource(stream: base)
         stream.open()
         let readReturned = expectation(description: "blocked read returned")
         DispatchQueue.global().async {
-            var buffer = [UInt8](repeating: 0, count: 16)
-            let count = stream.read(&buffer, maxLength: buffer.count)
-            XCTAssertEqual(count, -1, "close() must interrupt a blocked read")
+            do { _ = try stream.next(upTo: 16); XCTFail("Read succeeded on a closed source") }
+            catch { XCTAssertEqual((error as? POSIXError)?.code, .EBADF) }
             readReturned.fulfill()
         }
         Thread.sleep(forTimeInterval: 0.2)

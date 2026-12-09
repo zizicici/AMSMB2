@@ -715,12 +715,11 @@ public class SMB2FileOperations: NSObject, @unchecked Sendable {
      consumer asks for the next element, so memory stays at one chunk no matter
      how slow the consumer is or how large the file is. An error surfaced by a
      failing read ends the iteration at that point (earlier chunks stay with the
-     consumer); iteration does not register as a pending manager operation,
-     so `disconnectShare(gracefully: true)` does not wait for it and the next
-     pull fails once the connection is down. A stream abandoned mid-iteration
+     consumer); each active pull belongs to its original session.
+     A graceful close can proceed while the consumer is idle, and the next pull
+     fails after the session closes. A stream abandoned mid-iteration
      has its file handle closed asynchronously when the stream is released.
      */
-    @available(swift 5.9)
     open func contents<R: RangeExpression>(
         atPath path: String, range: R? = Range<UInt64>?.none
     ) -> AsyncThrowingStream<Data, any Error> where R.Bound: FixedWidthInteger {

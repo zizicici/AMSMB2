@@ -26,23 +26,10 @@ import SystemPackage
 let NSEC_PER_SEC = 1_000_000_000
 #endif
 
-#if swift(<6.2)
-public typealias SendableMetatype = Any
-#endif
-
 extension Optional {
     func unwrap() throws -> Wrapped {
         guard let self = self else {
             throw POSIXError(.noData, description: "Invalid/Empty data.")
-        }
-        return self
-    }
-}
-
-extension Optional where Wrapped: SMB2Client {
-    func unwrap() throws -> SMB2Client {
-        guard let self = self, self.fileDescriptor.isValidSocket else {
-            throw POSIXError(.socketNotConnected, description: "SMB2 server not connected.")
         }
         return self
     }
