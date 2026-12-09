@@ -129,7 +129,9 @@ extension SMB2Manager {
        - completionHandler: Called when the session has disconnected.
 
      A subsequent connection can proceed during cleanup. Earlier pending connects cannot publish a session.
-     A non-graceful disconnect also interrupts earlier sessions still draining on this manager.
+     A graceful disconnect waits for preceding disconnects to finish. A non-graceful disconnect
+     closes sessions still draining and cancels their pending graceful completions. Local file I/O
+     and progress handlers can finish independently after their SMB session closes.
      */
     @available(swift, obsoleted: 1.0)
     @objc(disconnectShareGracefully:completionHandler:)

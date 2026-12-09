@@ -49,14 +49,21 @@ public class SMB2Manager: NSObject, NSSecureCoding, Codable, NSCopying, CustomRe
     /// A disconnect retires these requests. Later operations have a separate group and connect lock.
     private final class Requests: Sendable {
         let operations = DispatchGroup()
+        let previousDisconnect = DispatchGroup()
         let connectLock = NSLock()
         let cancellation = SMB2Client.Cancellation()
+    }
+
+    private struct GracefulDisconnect: Sendable {
+        let client: SMB2Client?
+        let cancellation: SMB2Client.Cancellation
+        let finish: @Sendable ((any Error)?) -> Void
     }
 
     private let clientLock = NSLock()
     private var session: Session?
     private var requests = Requests()
-    private var draining: [ObjectIdentifier: SMB2Client.Cancellation] = [:]
+    private var draining: [ObjectIdentifier: GracefulDisconnect] = [:]
 
     var client: SMB2Client? {
         get { clientState.client }
@@ -365,48 +372,55 @@ public class SMB2Manager: NSObject, NSSecureCoding, Codable, NSCopying, CustomRe
 
      The manager releases the current session when this method is called. A subsequent connection
      may proceed during cleanup. Earlier pending connects cannot publish a session after this call.
-     A non-graceful disconnect also interrupts earlier sessions still draining on this manager.
+     A graceful disconnect waits for preceding disconnects to finish. A non-graceful disconnect
+     closes sessions still draining and cancels their pending graceful completions. Local file I/O
+     and progress handlers can finish independently after their SMB session closes.
      */
     open func disconnectShare(
         gracefully: Bool = false, completionHandler: SimpleCompletionHandler = nil
     ) {
         clientLock.lock()
-        let target = session
+        let target = session?.client
         let submitted = requests
         let cancellation = submitted.cancellation
-        let toCancel: [SMB2Client.Cancellation]
-        if gracefully {
-            draining[ObjectIdentifier(cancellation)] = cancellation
-            toCancel = []
-        } else {
-            toCancel = Array(draining.values) + [cancellation]
-            draining.removeAll()
-        }
         let next = Requests()
-        // A later graceful disconnect also waits for still-running work from an
-        // earlier retirement. New operations can start immediately on their own connection.
-        if submitted.operations.wait(timeout: .now()) == .timedOut {
-            next.operations.enter()
-            submitted.operations.notify(queue: q) { next.operations.leave() }
-        }
+        let closed = next.previousDisconnect
+        closed.enter()
         requests = next
         session = nil
-        clientLock.unlock()
         if gracefully {
-            submitted.operations.notify(queue: q) { [weak self] in
-                let result = Result<Void, any Error> {
-                    if let target { try target.client.disconnect() }
+            draining[ObjectIdentifier(cancellation)] = GracefulDisconnect(client: target, cancellation: cancellation) { [q] error in
+                closed.leave()
+                if let completionHandler { q.async { completionHandler(error) } }
+            }
+            clientLock.unlock()
+            submitted.previousDisconnect.notify(queue: q) { [self] in
+                submitted.operations.notify(queue: q) { [self] in
+                    let id = ObjectIdentifier(cancellation)
+                    let client = clientLock.withLock { draining[id]?.client }
+                    let result = Result<Void, any Error> { try client?.disconnect() }
+                    // A force-disconnect that took this record owns its completion.
+                    let pending = clientLock.withLock { draining.removeValue(forKey: id) }
+                    if let pending { Self.simpleResult(pending.finish)(result) }
                 }
-                if let self {
-                    _ = clientLock.withLock { draining.removeValue(forKey: ObjectIdentifier(cancellation)) }
-                }
-                Self.simpleResult(completionHandler)(result)
             }
         } else {
-            for cancellation in toCancel { cancellation.cancel(on: q) }
+            let pending = Array(draining.values)
+            draining.removeAll()
+            clientLock.unlock()
+            cancellation.cancel(on: q)
+            for old in pending { old.cancellation.cancel(on: q) }
             q.async {
-                target?.client.destroyContext()
-                completionHandler?(nil)
+                target?.destroyContext()
+                for old in pending {
+                    old.client?.destroyContext()
+                    old.finish(POSIXError(.ECANCELED))
+                }
+                // Wait for preceding teardowns, independently of retired local I/O.
+                submitted.previousDisconnect.notify(queue: self.q) {
+                    closed.leave()
+                    completionHandler?(nil)
+                }
             }
         }
     }
@@ -420,7 +434,9 @@ public class SMB2Manager: NSObject, NSSecureCoding, Codable, NSCopying, CustomRe
 
      The manager releases the current session when this method is called. A subsequent connection
      may proceed during cleanup. Earlier pending connects cannot publish a session after this call.
-     A non-graceful disconnect also interrupts earlier sessions still draining on this manager.
+     A graceful disconnect waits for preceding disconnects to finish. A non-graceful disconnect
+     closes sessions still draining and cancels their pending graceful completions. Local file I/O
+     and progress handlers can finish independently after their SMB session closes.
      */
     open func disconnectShare(gracefully: Bool = false) async throws {
         try await withCheckedThrowingContinuation { continuation in

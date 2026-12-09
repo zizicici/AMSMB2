@@ -974,6 +974,41 @@ class SMB2ManagerTests: XCTestCase, @unchecked Sendable {
         await fulfillment(of: [ended, closed], timeout: 10)
     }
 
+    func testForcedDisconnectCanFinishWhileOldProgressIsBlocked() async throws {
+        let smb = try XCTUnwrap(SMB2Manager(url: server, credential: credential))
+        try await smb.connectShare(name: share, encrypted: encrypted)
+        let path = fileName()
+        let inProgress = expectation(description: "local progress handler entered")
+        let resume = DispatchSemaphore(value: 0)
+        defer { resume.signal() }
+        let upload = expectation(description: "retired upload completed")
+        smb.write(data: Data([1]), toPath: path, progress: { _ in
+            inProgress.fulfill()
+            _ = resume.wait(timeout: .now() + 30)
+            return true
+        }) { _ in upload.fulfill() }
+        await fulfillment(of: [inProgress], timeout: 10)
+        let waiting = (0..<2).map { index in
+            let done = expectation(description: "cancelled graceful disconnect \(index)")
+            smb.disconnectShare(gracefully: true) { error in
+                XCTAssertEqual((error as? POSIXError)?.code, .ECANCELED)
+                done.fulfill()
+            }
+            return done
+        }
+        let forced = expectation(description: "local close finished")
+        smb.disconnectShare { error in
+            XCTAssertNil(error)
+            forced.fulfill()
+        }
+        await fulfillment(of: waiting + [forced], timeout: 5)
+        try await smb.connectShare(name: share, encrypted: encrypted)
+        try await smb.removeFile(atPath: path)
+        try await smb.disconnectShare(gracefully: true)
+        resume.signal()
+        await fulfillment(of: [upload], timeout: 5)
+    }
+
     func testCancelledUploadWakesReaderAndAllowsGracefulDisconnect() async throws {
         let smb = SMB2Manager(url: server, credential: credential)!
         let path = fileName()
