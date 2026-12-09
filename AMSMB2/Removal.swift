@@ -22,13 +22,6 @@ final class SMB2RemovalPlan {
         private let birthSeconds: UInt64
         private let birthNanoseconds: UInt64
 
-        // A missing Windows FILETIME is converted by the C ABI before it reaches Swift.
-        private static let missingBirthSeconds: UInt64 = {
-            var time = smb2_timeval()
-            smb2_win_to_timeval(0, &time)
-            return UInt64(truncatingIfNeeded: time.tv_sec)
-        }()
-
         init(_ stat: smb2_stat_64) {
             type = stat.resourceType
             inode = stat.smb2_ino
@@ -45,7 +38,7 @@ final class SMB2RemovalPlan {
                 throw POSIXError(.ESTALE)
             }
             // Some servers omit creation time in the listing or round it to seconds.
-            if birthNanoseconds == 0 && (birthSeconds == 0 || birthSeconds == Self.missingBirthSeconds) { return }
+            if birthNanoseconds == 0 && (birthSeconds == 0 || birthSeconds == SMB2Timestamp.missingStatSeconds) { return }
             guard stat.smb2_btime == birthSeconds,
                   birthNanoseconds == 0 || stat.smb2_btime_nsec == birthNanoseconds else {
                 throw POSIXError(.ESTALE)

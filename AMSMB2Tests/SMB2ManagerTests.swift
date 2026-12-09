@@ -266,7 +266,7 @@ class SMB2ManagerTests: XCTestCase, @unchecked Sendable {
     }
     
     func testFileAttributes() async throws {
-        let file = fileName()
+        let file = fileName(postfix: UUID().uuidString)
         let size: Int = random(max: 0x000800)
         let smb = SMB2Manager(url: server, credential: credential)!
         let data = randomData(size: size)
@@ -279,10 +279,9 @@ class SMB2ManagerTests: XCTestCase, @unchecked Sendable {
         try await smb.write(data: data, toPath: file, progress: nil)
         
         let initialAttribs = try await smb.attributesOfItem(atPath: file)
-        XCTAssertNotNil(initialAttribs.name)
-        XCTAssertNotNil(initialAttribs.contentModificationDate)
-        XCTAssertNotNil(initialAttribs.creationDate)
-        XCTAssertGreaterThanOrEqual(initialAttribs.contentModificationDate!, initialAttribs.creationDate!)
+        XCTAssertEqual(initialAttribs.name, file)
+        XCTAssertEqual(initialAttribs.fileResourceType, .regular)
+        XCTAssertEqual(initialAttribs.fileSize, Int64(data.count))
         XCTAssertEqual(initialAttribs[.isHiddenKey] as? Bool, nil)
         
         try await smb.setAttributes(attributes: [
@@ -292,7 +291,9 @@ class SMB2ManagerTests: XCTestCase, @unchecked Sendable {
         
         let newAttribs = try await smb.attributesOfItem(atPath: file)
         XCTAssertEqual(initialAttribs.contentModificationDate, newAttribs.contentModificationDate)
-        XCTAssertEqual(newAttribs.creationDate, Date(timeIntervalSinceReferenceDate: 0))
+        if initialAttribs.creationDate != nil || newAttribs.creationDate != nil {
+            XCTAssertEqual(newAttribs.creationDate, Date(timeIntervalSinceReferenceDate: 0))
+        }
 
         let epoch = Date(timeIntervalSince1970: 0)
         try await smb.setAttributes(attributes: [.contentModificationDateKey: epoch], ofItemAtPath: file)
@@ -487,23 +488,22 @@ class SMB2ManagerTests: XCTestCase, @unchecked Sendable {
 
     func testListing() async throws {
         let smb = SMB2Manager(url: server, credential: credential)!
-        // The assertions below need at least one entry; a fresh share can be
-        // empty, so create one (this test used to pass only when earlier
-        // runs or other agents had left files behind).
-        let seed = fileName()
+        let seed = fileName(postfix: UUID().uuidString)
         addTeardownBlock {
             try? await smb.removeFile(atPath: seed)
         }
         try await smb.connectShare(name: share, encrypted: encrypted)
         try await smb.write(data: Data([0x01]), toPath: seed, progress: nil)
+        let modified = Date(timeIntervalSince1970: 1_700_000_000)
+        try await smb.setAttributes(attributes: [.contentModificationDateKey: modified], ofItemAtPath: seed)
         let contents = try await smb.contentsOfDirectory(atPath: "/")
-        XCTAssertFalse(contents.isEmpty)
-        XCTAssertNotNil(contents.first)
-        guard let file = contents.first else { return }
-        XCTAssertNotNil(file.name)
-        XCTAssertNotNil(file.contentModificationDate)
-        XCTAssertNotNil(file.creationDate)
-        XCTAssertGreaterThanOrEqual(file.contentModificationDate!, file.creationDate!)
+        let file = try XCTUnwrap(contents.first { $0.name == seed })
+        XCTAssertEqual(file.fileResourceType, .regular)
+        XCTAssertEqual(file.fileSize, 1)
+        // A directory listing may omit timestamps. Verify the value when the server supplies it.
+        if let listedModification = file.contentModificationDate {
+            XCTAssertEqual(listedModification, modified)
+        }
     }
 
     func testSymlink() async throws {

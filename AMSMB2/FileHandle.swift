@@ -700,9 +700,9 @@ extension smb2_stat_64 {
             dic[.isHiddenKey] = true
         }
 
-        dic[.contentModificationDateKey] = Date(smb2Seconds: smb2_mtime, nanoseconds: smb2_mtime_nsec)
-        dic[.attributeModificationDateKey] = Date(smb2Seconds: smb2_ctime, nanoseconds: smb2_ctime_nsec)
-        dic[.contentAccessDateKey] = Date(smb2Seconds: smb2_atime, nanoseconds: smb2_atime_nsec)
-        dic[.creationDateKey] = Date(smb2Seconds: smb2_btime, nanoseconds: smb2_btime_nsec)
+        dic[.contentModificationDateKey] = Date(smb2StatSeconds: smb2_mtime, nanoseconds: smb2_mtime_nsec)
+        dic[.attributeModificationDateKey] = Date(smb2StatSeconds: smb2_ctime, nanoseconds: smb2_ctime_nsec)
+        dic[.contentAccessDateKey] = Date(smb2StatSeconds: smb2_atime, nanoseconds: smb2_atime_nsec)
+        dic[.creationDateKey] = Date(smb2StatSeconds: smb2_btime, nanoseconds: smb2_btime_nsec)
     }
 }

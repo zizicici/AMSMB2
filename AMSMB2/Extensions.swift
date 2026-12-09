@@ -186,6 +186,11 @@ extension RangeExpression where Bound: FixedWidthInteger {
 }
 
 extension Date {
+    init?(smb2StatSeconds seconds: UInt64, nanoseconds: UInt64) {
+        guard seconds != SMB2Timestamp.missingStatSeconds || nanoseconds != 0 else { return nil }
+        self.init(smb2Seconds: seconds, nanoseconds: nanoseconds)
+    }
+
     init(smb2Seconds: UInt64, nanoseconds: UInt64) {
         // The stat ABI stores negative Unix seconds in an unsigned 64-bit field.
         // Keep the full range even when the platform's Int and time_t are 32-bit.
@@ -198,6 +203,13 @@ extension Date {
 
 struct SMB2Timestamp: Equatable, Sendable {
     private static let unixEpochSecondsSince1601: Int64 = 11_644_473_600
+
+    // The native stat ABI exposes an unavailable FILETIME after conversion to time_t.
+    static let missingStatSeconds: UInt64 = {
+        var time = smb2_timeval()
+        smb2_win_to_timeval(0, &time)
+        return UInt64(truncatingIfNeeded: time.tv_sec)
+    }()
 
     /// The latest whole second accepted by the FILETIME encoder. Reserve
     /// one second for fractional ticks to keep the 64-bit sum representable.
@@ -221,8 +233,17 @@ struct SMB2Timestamp: Equatable, Sendable {
 
         // Apply the epoch offset to whole seconds so it cannot round away fractional ticks.
         let seconds = UInt64(signedSeconds + Self.unixEpochSecondsSince1601)
-        let nanoseconds = UInt64((interval - integralSeconds) * Double(NSEC_PER_SEC))
-        fileTime = seconds * 10_000_000 + nanoseconds / 100
+        var ticks = UInt64((interval - integralSeconds) * 10_000_000)
+        // Stat returns whole microseconds. Floating-point conversion can put its
+        // Date just below the original microsecond, so writing it would lose one.
+        let microseconds = ticks / 10
+        func statDate(_ us: UInt64) -> Date {
+            Date(smb2Seconds: UInt64(bitPattern: signedSeconds), nanoseconds: us * 1_000)
+        }
+        if statDate(microseconds + 1) == date, statDate(microseconds) != date {
+            ticks = (microseconds + 1) * 10
+        }
+        fileTime = seconds * 10_000_000 + ticks
         // FILE_BASIC_INFORMATION interprets zero as a request to keep the current timestamp.
         guard fileTime != 0 else { throw Self.invalidDateError }
     }
