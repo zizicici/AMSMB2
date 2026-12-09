@@ -35,6 +35,42 @@ final class SMB2FileStatTests: XCTestCase {
         XCTAssertFalse(SMB2RemovalPlan.Identity(listed).canReopen)
     }
 
+    func testRemovalRejectsSameNameReplacementWhenFstatSuppliesTheMissingInode() throws {
+        // A whole-second birth time requires an anchor. Subsecond precision allows
+        // the initial handle to close without an anchor. The replacement has the
+        // same name, type and birth time in both cases; only its inode differs.
+        for fractionalTicks: UInt64 in [0, 1_250_000] {
+            let birth = UInt64(133_444_736_000_000_000) + fractionalTicks
+            try withRemovalPeer(preflight: { peer in
+                try peer.preflightChild(inode: 41, birth: birth)
+                if fractionalTicks == 0 {
+                    try peer.open("tree/child", handle: 3, access: .fileReadAttributes, share: [.read, .write, .delete])
+                    try peer.stat(handle: 3, inode: 41, birth: birth)
+                }
+                try peer.close(handles: [2])
+            }, replay: { peer in
+                try peer.open("tree/child", handle: 4, access: [.fileReadAttributes, .delete], share: [.read, .write, .delete])
+                try peer.stat(handle: 4, inode: 42, birth: birth)
+                // Rejection may only close handles. It must never set delete disposition.
+                try peer.close(handles: fractionalTicks == 0 ? [1, 3, 4] : [1, 4])
+            }) { plan in
+                XCTAssertThrowsError(try plan.remove()) { XCTAssertEqual(($0 as? POSIXError)?.code, .ESTALE) }
+            }
+        }
+    }
+
+    func testRemovalUsesTheOriginalHandleWhenFstatAlsoOmitsTheInode() throws {
+        try withRemovalPeer(preflight: { peer in
+            try peer.preflightChild(inode: 0, birth: 133_444_736_000_000_000)
+        }, replay: { peer in
+            // No CLOSE or name lookup is allowed between that first OPEN and deletion.
+            try peer.deleteAndClose(handle: 2)
+            try peer.deleteAndClose(handle: 1)
+        }) { plan in
+            try plan.remove()
+        }
+    }
+
     func testFileInfoPreservesMetadataAndPre1970Timestamps() throws {
         let attributes = UInt32(SMB2_FILE_ATTRIBUTE_ARCHIVE)
         try withStatPeer(replies: [tagReply(), .all(attributes: attributes)]) { file in
@@ -194,6 +230,49 @@ final class SMB2FileStatTests: XCTestCase {
         expectsClose: Bool = true,
         check: (SMB2FileHandle) throws -> Void
     ) throws {
+        try withPeer(serve: { peerFD in
+            let members = try StatReply.requests(on: peerFD)
+            var order = [Int](replies.indices)
+            if reverseReplyOrder { order.reverse() }
+            for index in order {
+                guard let reply = replies[index] else { continue }
+                try sendPacket(peerFD, reply.packet(for: members[index]))
+            }
+            if expectsClose {
+                let request = try receivePacket(peerFD)
+                XCTAssertEqual(request.integer(at: 12, as: UInt16.self), UInt16(SMB2_CLOSE.rawValue))
+                var body = Data(repeating: 0, count: 60)
+                body.put(UInt16(60), at: 0)
+                try sendPacket(peerFD, responseHeader(for: request) + body)
+            } else {
+                var byte: UInt8 = 0
+                XCTAssertEqual(recv(peerFD, &byte, 1, 0), 0, "client must tear the connection down")
+            }
+        }) { client in
+            let file = try SMB2FileHandle(fileDescriptor: UUID().uuid, on: client)
+            defer { try? file.close() }
+            try check(file)
+        }
+    }
+
+    private func withRemovalPeer(preflight: @escaping @Sendable (RemovalPeer) throws -> Void,
+                                 replay: @escaping @Sendable (RemovalPeer) throws -> Void,
+                                 check: (SMB2RemovalPlan) throws -> Void) throws {
+        let startReplay = DispatchSemaphore(value: 0)
+        try withPeer(serve: { fd in
+            let peer = RemovalPeer(fd: fd)
+            try preflight(peer)
+            guard startReplay.wait(timeout: .now() + 5) == .success else { throw POSIXError(.ETIMEDOUT) }
+            try replay(peer)
+        }) { client in
+            let plan = try SMB2RemovalPlan("tree", on: client)
+            startReplay.signal()
+            try check(plan)
+        }
+    }
+
+    private func withPeer(serve: @escaping @Sendable (Int32) throws -> Void,
+                          check: (SMB2Client) throws -> Void) throws {
         var sockets: [Int32] = [-1, -1]
 #if canImport(Darwin)
         let socketType = SOCK_STREAM
@@ -210,49 +289,16 @@ final class SMB2FileStatTests: XCTestCase {
         var noSignal: Int32 = 1
         _ = setsockopt(peerFD, SOL_SOCKET, SO_NOSIGPIPE, &noSignal, socklen_t(MemoryLayout<Int32>.size))
 #endif
-        let finished = expectation(description: "SMB query peer completed")
+        let finished = expectation(description: "SMB test peer completed")
         DispatchQueue.global().async {
             defer {
                 _ = close(peerFD)
                 finished.fulfill()
             }
             do {
-                let packet = try receivePacket(peerFD)
-                var members = [Data]()
-                var slice = packet
-                while true {
-                    members.append(slice)
-                    let next = slice.integer(at: 20, as: UInt32.self)
-                    if next == 0 || next >= slice.count { break }
-                    slice = slice.subdata(in: Int(next)..<slice.count)
-                }
-                XCTAssertEqual(members.count, 2, "fstat sends one compound with two queries")
-                XCTAssertEqual(members[0].integer(at: 12, as: UInt16.self), UInt16(SMB2_QUERY_INFO.rawValue))
-                XCTAssertEqual(members[1].integer(at: 12, as: UInt16.self), UInt16(SMB2_QUERY_INFO.rawValue))
-                XCTAssertGreaterThan(members[0].integer(at: 20, as: UInt32.self), 0, "chained via NextCommand")
-                XCTAssertEqual(members[1].integer(at: 20, as: UInt32.self), 0)
-                XCTAssertEqual(members[0][67], UInt8(SMB2_FILE_ATTRIBUTE_TAG_INFORMATION))
-                XCTAssertEqual(members[1][67], UInt8(SMB2_FILE_ALL_INFORMATION))
-
-                var order = [Int](replies.indices)
-                if reverseReplyOrder { order.reverse() }
-                for index in order {
-                    guard let reply = replies[index] else { continue }
-                    try sendPacket(peerFD, reply.packet(for: members[index]))
-                }
-
-                if expectsClose {
-                    let request = try receivePacket(peerFD)
-                    XCTAssertEqual(request.integer(at: 12, as: UInt16.self), UInt16(SMB2_CLOSE.rawValue))
-                    var body = Data(repeating: 0, count: 60)
-                    body.put(UInt16(60), at: 0)
-                    try sendPacket(peerFD, responseHeader(for: request) + body)
-                } else {
-                    var byte: UInt8 = 0
-                    XCTAssertEqual(recv(peerFD, &byte, 1, 0), 0, "client must tear the connection down")
-                }
+                try serve(peerFD)
             } catch {
-                XCTFail("SMB query peer failed: \(error)")
+                XCTFail("SMB test peer failed: \(error)")
             }
         }
 
@@ -264,13 +310,11 @@ final class SMB2FileStatTests: XCTestCase {
             context.pointee.max_transact_size = 65_536
         }
         client.timeout = 2
-        let file = try SMB2FileHandle(fileDescriptor: UUID().uuid, on: client)
         defer {
-            try? file.close()
             client.destroyContext()
             wait(for: [finished], timeout: 8)
         }
-        try check(file)
+        try check(client)
     }
 }
 
@@ -278,6 +322,20 @@ private struct StatReply: Sendable {
     let infoClass: UInt8
     var status: UInt32 = 0
     var output = Data()
+
+    static func requests(on fd: Int32) throws -> [Data] {
+        let packet = try receivePacket(fd)
+        let split = Int(packet.integer(at: 20, as: UInt32.self))
+        guard split >= 104, packet.count >= split + 104 else { throw POSIXError(.EIO) }
+        let members = [Data(packet.prefix(split)), Data(packet.dropFirst(split))]
+        for request in members {
+            XCTAssertEqual(request.integer(at: 12, as: UInt16.self), UInt16(SMB2_QUERY_INFO.rawValue))
+        }
+        XCTAssertEqual(members[1].integer(at: 20, as: UInt32.self), 0)
+        XCTAssertEqual(members[0][67], UInt8(SMB2_FILE_ATTRIBUTE_TAG_INFORMATION))
+        XCTAssertEqual(members[1][67], UInt8(SMB2_FILE_ALL_INFORMATION))
+        return members
+    }
 
     static func all(attributes: UInt32) -> Self {
         var output = Data(repeating: 0, count: 100)
@@ -298,15 +356,106 @@ private struct StatReply: Sendable {
     }
 
     func packet(for request: Data) -> Data {
-        var body = Data(repeating: 0, count: 8)
-        body.put(UInt16(9), at: 0)
-        if status == 0 {
-            body.put(UInt16(72), at: 2)
-            body.put(UInt32(output.count), at: 4)
-            body.append(output)
-        }
-        return responseHeader(for: request, status: status) + body
+        XCTAssertEqual(request[67], infoClass)
+        return queryResponse(for: request, status: status, output: output)
     }
+}
+
+/// A one-child directory. SMB open IDs identify individual handles independently
+/// of the filesystem inode reported by QUERY_DIRECTORY and FILE_ALL_INFORMATION.
+private struct RemovalPeer {
+    let fd: Int32
+
+    private func receive(_ command: smb2_command) throws -> Data {
+        let packet = try receivePacket(fd)
+        let actual = packet.integer(at: 12, as: UInt16.self)
+        guard actual == UInt16(command.rawValue) else {
+            XCTFail("Expected SMB command \(command.rawValue), got \(actual)")
+            throw POSIXError(.EIO)
+        }
+        return packet
+    }
+
+    func open(_ path: String, handle: UInt8, access: SMB2FileHandle.Access, share: SMB2FileHandle.ShareAccess) throws {
+        let request = try receive(SMB2_CREATE)
+        let start = Int(request.integer(at: 108, as: UInt16.self))
+        let length = Int(request.integer(at: 110, as: UInt16.self))
+        let name = String(data: request.subdata(in: start..<start + length), encoding: .utf16LittleEndian)
+        XCTAssertEqual(name?.replacingOccurrences(of: "\\", with: "/"), path)
+        XCTAssertEqual(request.integer(at: 88, as: UInt32.self), access.rawValue)
+        XCTAssertEqual(request.integer(at: 96, as: UInt32.self), share.rawValue)
+        XCTAssertNotEqual(request.integer(at: 104, as: UInt32.self) & UInt32(SMB2_FILE_OPEN_REPARSE_POINT), 0)
+        var body = Data(repeating: 0, count: 88)
+        body.put(UInt16(89), at: 0)
+        body.replaceSubrange(64..<80, with: Data(repeating: handle, count: 16))
+        try sendPacket(fd, responseHeader(for: request) + body)
+    }
+
+    func stat(handle: UInt8, inode: UInt64, birth: UInt64, directory: Bool = false) throws {
+        let requests = try StatReply.requests(on: fd)
+        for request in requests { XCTAssertEqual(request[88..<104], Data(repeating: handle, count: 16)) }
+        let tag = StatReply(infoClass: requests[0][67], output: Data(repeating: 0, count: 8))
+        var all = StatReply.all(attributes: directory ? UInt32(SMB2_FILE_ATTRIBUTE_DIRECTORY) : 0)
+        all.output.put(birth, at: 0)
+        all.output.put(inode, at: 64)
+        try sendPacket(fd, tag.packet(for: requests[0]))
+        try sendPacket(fd, all.packet(for: requests[1]))
+    }
+
+    func preflightChild(inode: UInt64, birth: UInt64) throws {
+        try open("tree", handle: 1, access: [.listDirectory, .fileReadAttributes, .delete], share: .read)
+        try stat(handle: 1, inode: 10, birth: birth, directory: true)
+        let request = try receive(SMB2_QUERY_DIRECTORY)
+        XCTAssertEqual(request[72..<88], Data(repeating: 1, count: 16))
+        XCTAssertEqual(request[66], UInt8(SMB2_FILE_ID_FULL_DIRECTORY_INFORMATION))
+        let name = try XCTUnwrap("child".data(using: .utf16LittleEndian))
+        var entry = Data(repeating: 0, count: 80)
+        entry.put(birth, at: 8)
+        entry.put(UInt32(name.count), at: 60)
+        entry.put(UInt64(0), at: 72) // Directory enumeration omits the inode.
+        entry.append(name)
+        try sendPacket(fd, queryResponse(for: request, output: entry))
+        let end = try receive(SMB2_QUERY_DIRECTORY)
+        try sendPacket(fd, queryResponse(for: end, status: UInt32(SMB2_STATUS_NO_MORE_FILES), output: Data()))
+        try open("tree/child", handle: 2, access: [.fileReadAttributes, .delete], share: [.read, .write])
+        try stat(handle: 2, inode: inode, birth: birth)
+    }
+
+    func close(handles: Set<UInt8>) throws {
+        var pending = handles
+        while !pending.isEmpty {
+            let request = try receive(SMB2_CLOSE)
+            let handle = request[72]
+            guard pending.remove(handle) != nil else {
+                XCTFail("Unexpected CLOSE for handle \(handle)")
+                throw POSIXError(.EIO)
+            }
+            XCTAssertEqual(request[72..<88], Data(repeating: handle, count: 16))
+            var body = Data(repeating: 0, count: 60)
+            body.put(UInt16(60), at: 0)
+            try sendPacket(fd, responseHeader(for: request) + body)
+        }
+    }
+
+    func deleteAndClose(handle: UInt8) throws {
+        let request = try receive(SMB2_SET_INFO)
+        XCTAssertEqual(request[67], UInt8(SMB2_FILE_DISPOSITION_INFORMATION))
+        XCTAssertEqual(request[80..<96], Data(repeating: handle, count: 16))
+        XCTAssertEqual(request[Int(request.integer(at: 72, as: UInt16.self))], 1)
+        try sendPacket(fd, responseHeader(for: request) + Data([2, 0]))
+        try close(handles: [handle])
+    }
+}
+
+private func queryResponse(for request: Data, status: UInt32 = 0, output: Data) -> Data {
+    var body = Data(repeating: 0, count: 8)
+    body.put(UInt16(9), at: 0)
+    if status == 0 {
+        body.put(UInt16(72), at: 2)
+        body.put(UInt32(output.count), at: 4)
+        body.append(output)
+    }
+    return responseHeader(for: request, status: status) + body
 }
 
 private func responseHeader(for request: Data, status: UInt32 = 0) -> Data {
