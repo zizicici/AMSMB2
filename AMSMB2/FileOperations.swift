@@ -590,7 +590,9 @@ public class SMB2FileOperations: NSObject, @unchecked Sendable {
 
             var contents = Data()
             try SMBFileTransfer.read(
-                client: client, path: path, range: range, to: .collect { contents.append($0) }, progress: progress
+                client: client, path: path, range: range, to: .collect { chunk in
+                    if contents.isEmpty { contents = chunk } else { contents.append(chunk) }
+                }, progress: progress
             )
             return contents
         }
