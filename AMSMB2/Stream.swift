@@ -15,22 +15,31 @@ struct SMB2UploadBuffer {
     let highWaterMark: Int
     private var reading = Data()
     private var pending = Data()
-    private(set) var oversizedOwner: Data?
+    private enum OversizedBatch {
+        case buffered(Data)
+        case finalSliceInUse
+    }
+    private var oversizedBatch: OversizedBatch?
+
+    var oversizedOwner: Data? {
+        if case let .buffered(owner) = oversizedBatch { return owner }
+        return nil
+    }
 
     var count: Int { reading.count + pending.count }
 
     init(highWaterMark: Int = 4 << 20) { self.highWaterMark = highWaterMark }
 
     func hasSpace(for nextCount: Int?) -> Bool {
+        if oversizedBatch != nil { return false }
         if count == 0 { return true }
-        if oversizedOwner != nil { return false }
         return nextCount.map { $0 <= highWaterMark - count } ?? (count < highWaterMark)
     }
 
     mutating func append(_ chunk: Data) {
         guard !chunk.isEmpty else { return }
         if chunk.count > highWaterMark {
-            oversizedOwner = chunk
+            oversizedBatch = .buffered(chunk)
             pending = chunk
         } else {
             chunk.withUnsafeBytes { bytes in
@@ -44,11 +53,17 @@ struct SMB2UploadBuffer {
         let chunk = reading.prefix(limit)
         if chunk.count == reading.count {
             reading = Data()
-            oversizedOwner = nil
+            if oversizedBatch != nil { oversizedBatch = .finalSliceInUse }
         } else {
             reading = reading.dropFirst(chunk.count)
         }
         return chunk
+    }
+
+    mutating func acknowledgeRead() -> Bool {
+        guard case .finalSliceInUse = oversizedBatch else { return false }
+        oversizedBatch = nil
+        return true
     }
 }
 
@@ -134,6 +149,9 @@ final class SMBUploadSource<Seq>: @unchecked Sendable where Seq: AsyncSequence, 
             condition.unlock()
             withExtendedLifetime(borrowed) {}
         }
+        // The previous slice can share the whole oversized allocation. The
+        // writer drops it before requesting more data.
+        if buffer.acknowledgeRead() { spaceAvailable.continuation.yield(()) }
         while true {
             switch status {
             case .open:
@@ -145,7 +163,7 @@ final class SMBUploadSource<Seq>: @unchecked Sendable where Seq: AsyncSequence, 
                 if buffer.count > 0 {
                     borrowed = buffer.oversizedOwner
                     chunk = buffer.take(upTo: limit)
-                    spaceAvailable.continuation.yield(())
+                    if buffer.hasSpace(for: nil) { spaceAvailable.continuation.yield(()) }
                 }
                 if buffer.count == 0, let producerResult {
                     switch producerResult {

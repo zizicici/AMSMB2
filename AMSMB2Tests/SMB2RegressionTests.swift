@@ -355,16 +355,20 @@ final class SMB2RegressionTests: XCTestCase {
             XCTAssertEqual(released.wait(timeout: .now()), .timedOut)
             XCTAssertEqual(nextPull.wait(timeout: .now() + 0.15), .timedOut,
                            "Do not pull another element while the oversized allocation is resident")
-            var total = initial
-            while true {
-                let count = (try? stream.next(upTo: 64 * 1024).count) ?? -1
-                if count <= 0 {
-                    XCTAssertEqual(count, 0, "expected EOF, got an error")
-                    break
+            do {
+                // Hold the final slice as the writer does while waiting for WRITE and progress.
+                let tail = try stream.next(upTo: oversized)
+                XCTAssertEqual(tail.count + initial, oversized)
+                withExtendedLifetime(tail) {
+                    XCTAssertEqual(released.wait(timeout: .now()), .timedOut)
+                    XCTAssertEqual(nextPull.wait(timeout: .now() + 0.15), .timedOut,
+                                   "Do not pull while the writer is consuming the final oversized slice")
                 }
-                total += count
+            } catch {
+                XCTFail("Unexpected read error: \(error)")
             }
-            XCTAssertEqual(total, oversized)
+            XCTAssertEqual(try? stream.next(upTo: 64 * 1024).count, 0)
+            XCTAssertEqual(nextPull.wait(timeout: .now() + 2), .success)
             XCTAssertEqual(released.wait(timeout: .now() + 2), .success)
         }
         wait(for: [finished], timeout: 10)
