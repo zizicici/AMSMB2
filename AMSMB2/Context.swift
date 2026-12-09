@@ -52,10 +52,25 @@ final class SMB2Client: CustomReflectable, @unchecked Sendable {
         }
     }
 
-    private let configuredTimeout: Timeout
+    final class Cancellation: @unchecked Sendable {
+        private let lock = NSLock()
+        private var cancelled = false
 
-    init(timeout: Timeout = Timeout()) throws {
+        func cancel() {
+            lock.withLock { cancelled = true }
+        }
+
+        func check() throws {
+            if lock.withLock({ cancelled }) { throw POSIXError(.ECANCELED) }
+        }
+    }
+
+    private let configuredTimeout: Timeout
+    private let cancellation: Cancellation
+
+    init(timeout: Timeout = Timeout(), cancellation: Cancellation = Cancellation()) throws {
         self.configuredTimeout = timeout
+        self.cancellation = cancellation
         self.context = try smb2_init_context().unwrap()
     }
 
@@ -648,6 +663,7 @@ extension SMB2Client {
         let startTime = start ?? ProcessInfo.processInfo.systemUptime
         var sockets = ReplyPoll()
         while !cb.isFinished {
+            try cancellation.check()
             let context = try self.context.unwrap()
             let seconds = timeout
             var pollMilliseconds: Int32 = 1000
@@ -763,6 +779,7 @@ extension SMB2Client {
         throws -> (result: Int32, data: DataType)
     {
         try withThreadSafeContext { context -> (Int32, DataType) in
+            try cancellation.check()
             smb2_set_timeout(context, Int32(timeout))
             let cb = CBData()
             cb.client = self
@@ -827,6 +844,7 @@ extension SMB2Client {
         throws -> (status: UInt32, data: DataType)
     {
         try withThreadSafeContext { context -> (UInt32, DataType) in
+            try cancellation.check()
             // A directory operation may have spent its entire budget waiting
             // for this lock. Nothing has been queued on its behalf yet.
             if let start { try checkDeadline(since: start) }

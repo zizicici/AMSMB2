@@ -50,6 +50,7 @@ public class SMB2Manager: NSObject, NSSecureCoding, Codable, NSCopying, CustomRe
     private final class Requests: Sendable {
         let operations = DispatchGroup()
         let connectLock = NSLock()
+        let cancellation = SMB2Client.Cancellation()
     }
 
     private let clientLock = NSLock()
@@ -320,14 +321,14 @@ public class SMB2Manager: NSObject, NSSecureCoding, Codable, NSCopying, CustomRe
             {
                 client = current
             } else {
-                client = try self.connect(shareName: name, encrypted: encrypted)
+                client = try self.connect(shareName: name, encrypted: encrypted, for: requests)
             }
 
             // Workaround disgraceful disconnect issue (e.g. server timeout)
             do {
                 try client.echo()
             } catch {
-                client = try self.connect(shareName: name, encrypted: encrypted)
+                client = try self.connect(shareName: name, encrypted: encrypted, for: requests)
                 try client.echo()
             }
             try self.setClient(client, encrypted: encrypted, for: requests)
@@ -357,8 +358,9 @@ public class SMB2Manager: NSObject, NSSecureCoding, Codable, NSCopying, CustomRe
      Disconnects from a share.
 
      - Parameters:
-       - gracefully: Wait for operations submitted before this disconnect. Default value is `false`.
-       - completionHandler: closure will be run after enumerating is completed.
+       - gracefully: When true, wait for earlier operations and the server's disconnect reply.
+         The default closes locally and interrupts waits for SMB replies.
+       - completionHandler: Called when the session has disconnected.
 
      The manager releases the current session when this method is called. A subsequent connection
      may proceed during cleanup. Earlier pending connects cannot publish a session after this call.
@@ -369,6 +371,7 @@ public class SMB2Manager: NSObject, NSSecureCoding, Codable, NSCopying, CustomRe
         clientLock.lock()
         let target = session
         let submitted = requests
+        if !gracefully { submitted.cancellation.cancel() }
         let next = Requests()
         // A later graceful disconnect also waits for still-running work from an
         // earlier retirement. New operations can start immediately on their own connection.
@@ -379,18 +382,20 @@ public class SMB2Manager: NSObject, NSSecureCoding, Codable, NSCopying, CustomRe
         requests = next
         session = nil
         clientLock.unlock()
-        let close: @Sendable () -> Void = {
-            do {
-                try target?.client.disconnect()
-                completionHandler?(nil)
-            } catch {
-                completionHandler?(error)
-            }
-        }
         if gracefully {
-            submitted.operations.notify(queue: q, execute: close)
+            submitted.operations.notify(queue: q) {
+                do {
+                    try target?.client.disconnect()
+                    completionHandler?(nil)
+                } catch {
+                    completionHandler?(error)
+                }
+            }
         } else {
-            q.async(execute: close)
+            q.async {
+                target?.client.destroyContext()
+                completionHandler?(nil)
+            }
         }
     }
 
@@ -398,7 +403,8 @@ public class SMB2Manager: NSObject, NSSecureCoding, Codable, NSCopying, CustomRe
      Disconnects from a share.
 
      - Parameters:
-       - gracefully: Wait for operations submitted before this disconnect. Default value is `false`.
+       - gracefully: When true, wait for earlier operations and the server's disconnect reply.
+         The default closes locally and interrupts waits for SMB replies.
 
      The manager releases the current session when this method is called. A subsequent connection
      may proceed during cleanup. Earlier pending connects cannot publish a session after this call.
@@ -1670,8 +1676,8 @@ extension SMB2Manager {
         return (needsBrackets ? "[\(host)]" : host) + (port.map { ":\($0)" } ?? "")
     }
 
-    private func connect(shareName: String, encrypted: Bool) throws -> SMB2Client {
-        let client = try SMB2Client(timeout: configuredTimeout)
+    private func connect(shareName: String, encrypted: Bool, for requests: Requests) throws -> SMB2Client {
+        let client = try SMB2Client(timeout: configuredTimeout, cancellation: requests.cancellation)
         initClient(client, encrypted: encrypted)
         let server = Self.serverAddress(host: url.host!, port: url.port)
         // Pass nil so libsmb2's connect path leaves the credentials set by
@@ -1712,10 +1718,10 @@ extension SMB2Manager {
         shareName: String, encrypted: Bool, completionHandler: @Sendable @escaping (Result<T, any Error>) -> Void,
         handler: @Sendable @escaping (_ client: SMB2Client) throws -> T
     ) {
-        perform({ _, _ in
+        perform({ requests, _ in
             // The private IPC$ session has no other users. Release its transport
             // locally so a completed RPC never waits for extra teardown replies.
-            let client = try self.connect(shareName: shareName, encrypted: encrypted)
+            let client = try self.connect(shareName: shareName, encrypted: encrypted, for: requests)
             defer { client.destroyContext() }
             return try handler(client)
         }, completion: completionHandler)

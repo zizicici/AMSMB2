@@ -124,7 +124,8 @@ extension SMB2Manager {
      Disconnects from a share.
 
      - Parameters:
-       - gracefully: Wait for operations submitted before this disconnect. Default value is `false`.
+       - gracefully: When true, wait for earlier operations and the server's disconnect reply.
+         The default closes locally and interrupts waits for SMB replies.
        - completionHandler: Called when the session has disconnected.
 
      A subsequent connection can proceed during cleanup. Earlier pending connects cannot publish a session.

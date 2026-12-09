@@ -14,12 +14,7 @@ final class SMB2ConnectPollingTests: XCTestCase {
     private let streamSocket = Int32(SOCK_STREAM.rawValue)
     #endif
 
-    func testStalledCandidateStartsNextResolvedAddress() throws {
-        // A pipe's read end never becomes writable. It stands in for a pending
-        // connection without relying on the routing or firewall of the test host.
-        let listener = socket(AF_INET, streamSocket, 0)
-        XCTAssertGreaterThanOrEqual(listener, 0)
-        defer { _ = close(listener) }
+    private func listenOnLoopback(_ listener: Int32) throws -> String {
         var address = sockaddr_in()
         address.sin_family = sa_family_t(AF_INET)
         address.sin_addr.s_addr = inet_addr("127.0.0.1")
@@ -35,7 +30,43 @@ final class SMB2ConnectPollingTests: XCTestCase {
                       getsockname(listener, $0, &size) == 0 else { throw POSIXError(.EIO) }
             }
         }
-        let port = String(UInt16(bigEndian: address.sin_port))
+        return String(UInt16(bigEndian: address.sin_port))
+    }
+
+    func testImmediateDisconnectInterruptsPendingHandshakeWithTimeoutDisabled() throws {
+        let listener = socket(AF_INET, streamSocket, 0)
+        defer { _ = close(listener) }
+        let port = try listenOnLoopback(listener)
+        let url = try XCTUnwrap(URL(string: "smb://127.0.0.1:\(port)"))
+        let manager = try XCTUnwrap(SMB2Manager(url: url, credential: nil))
+        manager.timeout = 0
+        let connected = expectation(description: "pending connection cancelled")
+        manager.connectShare(name: "test") { error in
+            XCTAssertEqual((error as? POSIXError)?.code, .ECANCELED)
+            connected.fulfill()
+        }
+        var event = pollfd(fd: listener, events: Int16(POLLIN), revents: 0)
+        guard poll(&event, 1, 5000) == 1 else { return XCTFail("No connection reached the listener") }
+        let peer = accept(listener, nil, nil)
+        defer { _ = close(peer) }
+        event = pollfd(fd: peer, events: Int16(POLLIN), revents: 0)
+        guard poll(&event, 1, 5000) == 1 else { return XCTFail("No negotiation request arrived") }
+
+        let disconnected = expectation(description: "disconnected without a server reply")
+        manager.disconnectShare { error in
+            XCTAssertNil(error)
+            disconnected.fulfill()
+        }
+        wait(for: [connected, disconnected], timeout: 4)
+    }
+
+    func testStalledCandidateStartsNextResolvedAddress() throws {
+        // A pipe's read end never becomes writable. It stands in for a pending
+        // connection without relying on the routing or firewall of the test host.
+        let listener = socket(AF_INET, streamSocket, 0)
+        XCTAssertGreaterThanOrEqual(listener, 0)
+        defer { _ = close(listener) }
+        let port = try listenOnLoopback(listener)
         let client = try SMB2Client()
         client.timeout = 1
         var stalled: [Int32] = [-1, -1]
