@@ -32,6 +32,66 @@ final class SMB2FileStatTests: XCTestCase {
         }
     }
 
+    func testBatchedCopyUsesTheSameOffsetAfterARejectedLimit() throws {
+        try withCopyPeer(size: 65_537, serve: { peer in
+            try peer.copyChunks(offset: 0, lengths: [65_536, 1], status: UInt32(SMB2_STATUS_INVALID_PARAMETER),
+                                reply: [1, 65_536, 65_536])
+            try peer.copyChunks(offset: 0, lengths: [65_536], reply: [1, 0, 65_536])
+            try peer.copyChunks(offset: 65_536, lengths: [1], reply: [1, 0, 1])
+        })
+    }
+
+    func testBatchedCopyDoesNotRetryAPartialSuccess() throws {
+        try withCopyPeer(size: 65_537, serve: { peer in
+            try peer.copyChunks(offset: 0, lengths: [65_536, 1], reply: [1, 0, 65_536])
+        }, expectedError: .EIO)
+    }
+
+    func testBatchedCopyDoesNotTreatOtherErrorsAsLimits() throws {
+        try withCopyPeer(size: 65_537, serve: { peer in
+            try peer.copyChunks(offset: 0, lengths: [65_536, 1], status: UInt32(SMB2_STATUS_ACCESS_DENIED),
+                                reply: [1, 65_536, 65_536])
+        }, expectedError: .EACCES)
+    }
+
+    func testServerSideCopyWithProgressStopsAtTheFirstChunk() throws {
+        try withCopyPeer(size: 65_537, serve: { peer in
+            try peer.copyChunks(offset: 0, lengths: [65_536], reply: [1, 0, 65_536])
+        }, progress: { copied, total in
+            XCTAssertEqual(copied, 65_536)
+            XCTAssertEqual(total, 65_537)
+            return false
+        })
+    }
+
+    func testEmptyServerSideCopyCreatesTheDestinationWithoutCopyChunks() throws {
+        try withCopyPeer(size: 0, serve: { _ in })
+    }
+
+    private func withCopyPeer(size: UInt64, serve: @escaping @Sendable (RemovalPeer) throws -> Void,
+                              progress: SMB2FileOperations.ReadProgressHandler = nil,
+                              expectedError: POSIXErrorCode? = nil) throws {
+        try withPeer(serve: { fd in
+            let peer = RemovalPeer(fd: fd)
+            try peer.open("source", handle: 1, access: .readData, share: [.read, .write],
+                          reparsePoint: false, endOfFile: size)
+            try peer.resumeKey()
+            try peer.open("copy", handle: 2, access: .writeData, share: [.read, .write], reparsePoint: false)
+            try serve(peer)
+            try peer.close(handles: [1, 2])
+        }) { client in
+            func copy() throws {
+                try SMB2CopyDirectory.copy(client: client, fromPath: "source", toPath: "copy",
+                                           recursive: false, progress: { progress }, serverSide: true)
+            }
+            if let expectedError {
+                XCTAssertThrowsError(try copy()) { XCTAssertEqual(($0 as? POSIXError)?.code, expectedError) }
+            } else {
+                try copy()
+            }
+        }
+    }
+
     func testRenameOpensTheLinkItselfAndReportsAnUnconfirmedClose() throws {
         try withPeer(serve: { fd in
             try RemovalPeer(fd: fd).open("source/link", handle: 1, access: .delete, share: [.read, .write, .delete])
@@ -494,7 +554,7 @@ private struct RemovalPeer {
     }
 
     func open(_ path: String, handle: UInt8, access: SMB2FileHandle.Access, share: SMB2FileHandle.ShareAccess,
-              reparsePoint: Bool = true) throws {
+              reparsePoint: Bool = true, endOfFile: UInt64 = 0) throws {
         let request = try receive(SMB2_CREATE)
         let start = Int(request.integer(at: 108, as: UInt16.self))
         let length = Int(request.integer(at: 110, as: UInt16.self))
@@ -505,8 +565,44 @@ private struct RemovalPeer {
         XCTAssertEqual(request.integer(at: 104, as: UInt32.self) & UInt32(SMB2_FILE_OPEN_REPARSE_POINT) != 0, reparsePoint)
         var body = Data(repeating: 0, count: 88)
         body.put(UInt16(89), at: 0)
+        body.put(endOfFile, at: 48)
         body.replaceSubrange(64..<80, with: Data(repeating: handle, count: 16))
         try sendPacket(fd, responseHeader(for: request) + body)
+    }
+
+    func resumeKey() throws {
+        let request = try receive(SMB2_IOCTL)
+        XCTAssertEqual(request.integer(at: 68, as: UInt32.self), UInt32(SMB2_FSCTL_SRV_REQUEST_RESUME_KEY))
+        try ioctlReply(for: request, output: Data(repeating: 3, count: 24))
+    }
+
+    func copyChunks(offset: UInt64, lengths: [UInt32], status: UInt32 = 0, reply: [UInt32]) throws {
+        let request = try receive(SMB2_IOCTL)
+        XCTAssertEqual(request.integer(at: 68, as: UInt32.self), UInt32(SMB2_FSCTL_SRV_COPYCHUNK_WRITE))
+        let start = Int(request.integer(at: 88, as: UInt32.self))
+        XCTAssertEqual(request[start..<start + 24], Data(repeating: 3, count: 24))
+        XCTAssertEqual(request.integer(at: start + 24, as: UInt32.self), UInt32(lengths.count))
+        var cursor = offset
+        for (index, length) in lengths.enumerated() {
+            let chunk = start + 32 + index * 24
+            guard chunk + 24 <= request.count else { throw POSIXError(.EIO) }
+            XCTAssertEqual(request.integer(at: chunk, as: UInt64.self), cursor)
+            XCTAssertEqual(request.integer(at: chunk + 8, as: UInt64.self), cursor)
+            XCTAssertEqual(request.integer(at: chunk + 16, as: UInt32.self), length)
+            cursor += UInt64(length)
+        }
+        var output = Data()
+        for word in reply { output.append(value: word) }
+        try ioctlReply(for: request, status: status, output: output)
+    }
+
+    private func ioctlReply(for request: Data, status: UInt32 = 0, output: Data) throws {
+        var body = Data(repeating: 0, count: 48)
+        body.put(UInt16(49), at: 0)
+        body.replaceSubrange(4..<24, with: request[68..<88])
+        body.put(UInt32(112), at: 32)
+        body.put(UInt32(output.count), at: 36)
+        try sendPacket(fd, responseHeader(for: request, status: status) + body + output)
     }
 
     func stat(handle: UInt8, inode: UInt64, birth: UInt64, directory: Bool = false) throws {

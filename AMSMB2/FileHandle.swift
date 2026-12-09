@@ -452,15 +452,17 @@ final class SMB2FileHandle: @unchecked Sendable {
         return key
     }
 
-    /// Returns a smaller server limit if the request was rejected before copying any data.
-    func copyChunk(_ chunk: smb2_srv_copychunk, resumeKey: smb2_srv_copychunk_resume_key) throws -> UInt32? {
+    /// Returns a single-chunk fallback size when the server rejected the request's limits.
+    func copyChunks(_ chunks: [smb2_srv_copychunk], totalLength: UInt32,
+                    resumeKey: smb2_srv_copychunk_resume_key) throws -> UInt32? {
+        let count = UInt32(chunks.count)
         let (status, reply) = try withUnsafePointer(to: resumeKey) { key in
-            try withUnsafePointer(to: chunk) { chunk in
+            try chunks.withUnsafeBufferPointer { buffer in
                 try client.async_await(dataHandler: { _, ptr in
                     try ptr.unwrap().assumingMemoryBound(to: smb2_srv_copychunk_reply.self).pointee
                 }) { context, callback in
                     smb2_copychunk_async(context, UInt32(SMB2_FSCTL_SRV_COPYCHUNK_WRITE), key,
-                                         try self.handle.unwrap(), chunk, 1, { smb, status, output, callback in
+                                         try self.handle.unwrap(), buffer.baseAddress, count, { smb, status, output, callback in
                         defer { smb2_free_data(smb, output) }
                         // A positive EINVAL passes the typed limits to Swift's data handler.
                         // An ordinary error has no limits and follows the usual errno path.
@@ -472,10 +474,11 @@ final class SMB2FileHandle: @unchecked Sendable {
             }
         }
         if status == EINVAL {
-            guard let limit = reply.smallerCopyLength(than: chunk.length) else { throw POSIXError(.EINVAL) }
+            guard let limit = reply.fallbackCopyLength(chunkCount: count, chunkLength: chunks[0].length,
+                                                       totalLength: totalLength) else { throw POSIXError(.EINVAL) }
             return limit
         }
-        guard status == 0, reply.chunks_written == 1, reply.total_bytes_written == chunk.length else {
+        guard status == 0, reply.chunks_written == count, reply.total_bytes_written == totalLength else {
             throw POSIXError(.ioError, description: "Server did not confirm the complete copy.")
         }
         return nil
@@ -569,10 +572,12 @@ final class SMB2FileHandle: @unchecked Sendable {
 }
 
 extension smb2_srv_copychunk_reply {
-    func smallerCopyLength(than attempted: UInt32) -> UInt32? {
+    func fallbackCopyLength(chunkCount: UInt32, chunkLength: UInt32, totalLength: UInt32) -> UInt32? {
         let limit = min(chunk_bytes_written, total_bytes_written)
-        guard chunks_written > 0, limit > 0, limit < attempted else { return nil }
-        return limit
+        guard chunks_written > 0, limit > 0,
+              chunks_written < chunkCount || chunk_bytes_written < chunkLength || total_bytes_written < totalLength
+        else { return nil }
+        return min(chunkLength, limit)
     }
 }
 

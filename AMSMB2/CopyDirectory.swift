@@ -176,19 +176,30 @@ extension SMB2CopyDirectory {
         return try target.withAcknowledgedClose {
             let preferredSize = serverSide ? min(SMB2FileHandle.optimizedWriteSize(on: client), 1 << 20) : source.optimizedReadSize
             var serverLimit: UInt32?
+            var chunks: [smb2_srv_copychunk] = []
             var range = SMBTransferRange(end: size)
             var shouldContinue = true
             while shouldContinue, range.offset < size {
                 if let key {
-                    let length = UInt32(range.nextLength(upTo: serverLimit.map(Int.init) ?? preferredSize))
-                    let offset = UInt64(range.offset)
-                    let chunk = smb2_srv_copychunk(source_offset: offset, target_offset: offset, length: length, reserved: 0)
-                    if let limit = try target.copyChunk(chunk, resumeKey: key) {
+                    let chunkSize = serverLimit.map(Int.init) ?? preferredSize
+                    // The per-chunk limit keeps each batch at or below 16 MiB.
+                    let chunkCount = progress == nil && serverLimit == nil ? 16 : 1
+                    chunks.removeAll(keepingCapacity: true)
+                    var cursor = range
+                    while chunks.count < chunkCount, cursor.offset < size {
+                        let length = cursor.nextLength(upTo: chunkSize)
+                        let offset = UInt64(cursor.offset)
+                        chunks.append(smb2_srv_copychunk(source_offset: offset, target_offset: offset,
+                                                         length: UInt32(length), reserved: 0))
+                        cursor.offset += Int64(length)
+                    }
+                    let totalLength = UInt32(cursor.offset - range.offset)
+                    if let limit = try target.copyChunks(chunks, totalLength: totalLength, resumeKey: key) {
                         guard serverLimit == nil else { throw POSIXError(.EINVAL) }
                         serverLimit = limit
                         continue
                     }
-                    range.offset += Int64(length)
+                    range = cursor
                 } else {
                     guard let chunk = try range.read(upTo: preferredSize, requireFullLength: true, using: source.read(length:))
                     else { break }
