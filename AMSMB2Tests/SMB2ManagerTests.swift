@@ -850,6 +850,34 @@ class SMB2ManagerTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(preserved, remoteContents)
     }
 
+    func testShrinkingUploadSourceDoesNotTruncateExistingDestination() async throws {
+        let smb = try XCTUnwrap(SMB2Manager(url: server, credential: credential))
+        try await smb.connectShare(name: share, encrypted: encrypted)
+        let path = fileName()
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: url) }
+        try Data().write(to: url)
+        let source = try FileHandle(forWritingTo: url)
+        defer { try? source.close() }
+        try source.truncate(atOffset: 20 << 20)
+        try await smb.write(data: Data([1]), toPath: path, progress: nil)
+        addTeardownBlock { try? await smb.removeFile(atPath: path) }
+        try await smb.truncateFile(atPath: path, atOffset: 24 << 20)
+
+        do {
+            try await smb.uploadItem(at: url, toPath: path, overwrite: true) { written in
+                do { try source.truncate(atOffset: UInt64(written)) }
+                catch { XCTFail("Could not truncate the test source: \(error)") }
+                return true
+            }
+            XCTFail("Expected the upload to report that its source shrank")
+        } catch let error as POSIXError {
+            XCTAssertEqual(error.code, .EIO)
+        }
+        let attributes = try await smb.attributesOfItem(atPath: path)
+        XCTAssertEqual(attributes.fileSize, 24 << 20)
+    }
+
     func testUnreadableSourcePreservesUploadDestination() async throws {
         let smb = SMB2Manager(url: server, credential: credential)!
         try await smb.connectShare(name: share, encrypted: encrypted)

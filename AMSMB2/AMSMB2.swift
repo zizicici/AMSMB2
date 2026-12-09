@@ -1474,13 +1474,25 @@ public class SMB2Manager: NSObject, NSSecureCoding, Codable, NSCopying, CustomRe
                 try FileDescriptor.open($0.unwrap(), .readOnly, options: .closeOnExec)
             }
             try source.closeAfter {
-                try self.write(client: client, toPath: toPath, overwrite: overwrite, progress: progress, read: { buffer in
-                    try buffer.withUnsafeMutableBytes { try source.read(into: $0) }
-                }, atEnd: { written in
-                    // Use the open source itself: its name may have been replaced during the upload.
+                func regularFileSize() throws -> UInt64? {
                     var info = stat()
-                    return fstat(source.rawValue, &info) == 0 && info.st_mode & S_IFMT == S_IFREG &&
-                        info.st_size > 0 && UInt64(info.st_size) == written
+                    guard fstat(source.rawValue, &info) == 0 else {
+                        throw POSIXError(Errno(rawValue: errno), description: nil)
+                    }
+                    return info.st_mode & S_IFMT == S_IFREG ? UInt64(exactly: info.st_size) : nil
+                }
+                let initialSize = try regularFileSize()
+                try self.write(client: client, toPath: toPath, overwrite: overwrite, progress: progress, read: { buffer, offset in
+                    let count = try buffer.withUnsafeMutableBytes { try source.read(into: $0) }
+                    // Some virtual files report a nominal size. Confirm a real shrink on the same descriptor.
+                    if count == 0, let initialSize, offset < initialSize,
+                       let currentSize = try regularFileSize(), currentSize < initialSize {
+                        throw POSIXError(.ioError, description: "The local upload source was truncated during the transfer.")
+                    }
+                    return count
+                }, atEnd: { written in
+                    guard let initialSize, written > 0, written >= initialSize else { return false }
+                    return (try? regularFileSize()) == written
                 })
             }
         }
@@ -1913,19 +1925,19 @@ extension SMB2Manager {
     ) throws {
         try stream.withOpenStream {
             try write(client: client, toPath: toPath, offset: offset, chunkSize: chunkSize,
-                      progress: progress, read: stream.read(into:))
+                      progress: progress, read: { buffer, _ in try stream.read(into: &buffer) })
         }
     }
 
     private func write(
         client: SMB2Client, toPath: String, offset: Int64? = nil, overwrite: Bool = false,
-        chunkSize: Int = 0, progress: WriteProgressHandler, read: (inout Data) throws -> Int,
+        chunkSize: Int = 0, progress: WriteProgressHandler, read: (inout Data, UInt64) throws -> Int,
         atEnd: (UInt64) -> Bool = { _ in false }
     ) throws {
         let chunkSize = min(chunkSize > 0 ? chunkSize : SMB2FileHandle.optimizedWriteSize(on: client), 16 << 20)
         // The first read can still fail after opening the source.
         var buffer = Data(count: chunkSize)
-        var count = try read(&buffer)
+        var count = try read(&buffer, 0)
         let file: SMB2FileHandle
         if offset != nil {
             file = try SMB2FileHandle(forWritingAtPath: toPath, on: client)
@@ -1946,7 +1958,7 @@ extension SMB2Manager {
                 complete = atEnd(totalWritten)
                 break
             }
-            count = try read(&buffer)
+            count = try read(&buffer, totalWritten)
         }
         // An unwritten tail can also belong to the source through another name.
         if overwrite, complete {
