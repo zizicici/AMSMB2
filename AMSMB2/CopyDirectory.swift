@@ -45,7 +45,7 @@ struct SMB2CopyDirectory {
                 if entry.st.resourceType == .link {
                     let target = try SMB2FileHandle(forReadingAtPath: path.appendingPath(relativePath), on: client)
                     defer { try? target.close() }
-                    size = try target.fstat().smb2_size
+                    size = try target.initialReadSize
                 }
                 total = addBytes(total, Int64(clamping: size))
             }
@@ -160,7 +160,7 @@ extension SMB2CopyDirectory {
     ) throws -> Int64? {
         let source = try SMB2FileHandle(forReadingAtPath: path, on: client)
         defer { try? source.close() }
-        let size = Int64(clamping: try source.fstat().smb2_size)
+        let size = Int64(clamping: try source.initialReadSize)
         // A rejected resume-key request must leave the destination uncreated.
         let key = try serverSide ? source.requestResumeKey() : nil
         let target = try SMB2FileHandle(forCreatingIfNotExistsAtPath: destination, on: client)

@@ -39,7 +39,7 @@ enum SMBFileTransfer {
     ) throws {
         let file = try SMB2FileHandle(forReadingAtPath: path, on: client)
         defer { try? file.close() }
-        let filesize = Int64(clamping: try file.fstat().smb2_size)
+        let filesize = Int64(clamping: try file.initialReadSize)
         // Both operands are non-negative here (int64Range clamps negative
         // lower bounds to 0), so the subtraction cannot overflow.
         let length = range.upperBound - range.lowerBound
@@ -148,11 +148,12 @@ final class SMB2StreamReadCursor: @unchecked Sendable {
             if let file {
                 handle = file
             } else {
-                handle = try SMB2FileHandle(forReadingAtPath: path, includingAttributes: false, on: client)
+                handle = try SMB2FileHandle(forReadingAtPath: path, on: client)
                 file = handle
                 try handle.seek(offset: range.offset, from: .start)
             }
-            let data = try range.read(upTo: handle.optimizedReadSize, using: handle.read(length:))?.data
+            let length = handle.streamReadSize(at: range.offset)
+            let data = try range.read(upTo: length, using: handle.read(length:))?.data
             if data == nil || range.offset == range.end { finish() }
             return data
         } catch {

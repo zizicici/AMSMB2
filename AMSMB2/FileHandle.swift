@@ -77,11 +77,11 @@ extension FileDescriptor.OpenOptions {
 final class SMB2FileHandle: @unchecked Sendable {
     private let client: SMB2Client
     private var handle: smb2fh?
+    private let createEndOfFile: UInt64?
 
-    convenience init(forReadingAtPath path: String, includingAttributes: Bool = true, on client: SMB2Client) throws {
-        let access: Access = includingAttributes ? [.readData, .fileReadAttributes] : .readData
+    convenience init(forReadingAtPath path: String, on client: SMB2Client) throws {
         do {
-            try self.init(path: path, desiredAccess: access, shareAccess: [.read, .write],
+            try self.init(path: path, desiredAccess: .readData, shareAccess: [.read, .write],
                           createDisposition: .open, createOptions: .nonDirectoryFile, on: client)
         } catch POSIXError.ENOLINK {
             // The native open can follow a relative link when the server stops on one.
@@ -121,9 +121,10 @@ final class SMB2FileHandle: @unchecked Sendable {
         createOptions: CreateOptions = [], since start: TimeInterval? = nil, on client: SMB2Client
     ) throws {
         try path.validateCString()
-        let (_, fileID) = try path.trimmedPath.withCString { path in
+        let opened = try path.trimmedPath.withCString { path in
             try client.async_await_pdu(since: start, dataHandler: { _, reply in
-                try reply.unwrap().assumingMemoryBound(to: smb2_create_reply.self).pointee.file_id
+                let reply = try reply.unwrap().assumingMemoryBound(to: smb2_create_reply.self).pointee
+                return (id: reply.file_id, endOfFile: reply.end_of_file)
             }) {
                 context, cbPtr -> UnsafeMutablePointer<smb2_pdu>? in
                 var req = smb2_create_request()
@@ -136,12 +137,13 @@ final class SMB2FileHandle: @unchecked Sendable {
                 req.name = path
                 return smb2_cmd_create_async(context, &req, SMB2Client.generic_handler, cbPtr)
             }
-        }
-        try self.init(fileDescriptor: fileID, on: client)
+        }.data
+        try self.init(fileDescriptor: opened.id, endOfFile: opened.endOfFile, on: client)
     }
     
-    init(fileDescriptor: smb2_file_id, on client: SMB2Client) throws {
+    init(fileDescriptor: smb2_file_id, endOfFile: UInt64? = nil, on client: SMB2Client) throws {
         self.client = client
+        createEndOfFile = endOfFile
         var fileDescriptor = fileDescriptor
         self.handle = try client.withThreadSafeContext { context in
             if let handle = smb2_fh_from_file_id(context, &fileDescriptor) { return handle }
@@ -174,6 +176,13 @@ final class SMB2FileHandle: @unchecked Sendable {
         }
         self.client = client
         self.handle = handle
+        createEndOfFile = nil
+    }
+
+    /// The CREATE reply supplies a size even on a data-only handle. For a link followed
+    /// by the native open, obtain the size from the resolved handle before starting I/O.
+    var initialReadSize: UInt64 {
+        get throws { try createEndOfFile ?? fstat().smb2_size }
     }
 
     func close(requireAcknowledgement: Bool = false, since start: TimeInterval? = nil) throws {
@@ -322,6 +331,12 @@ final class SMB2FileHandle: @unchecked Sendable {
     var optimizedReadSize: Int {
         let size = (try? client.withThreadSafeContext(smb2_get_max_read_size)) ?? 0
         return size > 0 ? Int(clamping: size) : Self.unnegotiatedChunkSize
+    }
+
+    func streamReadSize(at offset: Int64) -> Int {
+        guard let size = createEndOfFile, UInt64(offset) <= size else { return optimizedReadSize }
+        // A pull at the original EOF still checks for growth. One byte is enough to find it.
+        return min(optimizedReadSize, max(1, Int(clamping: size - UInt64(offset))))
     }
 
     @discardableResult

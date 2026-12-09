@@ -659,7 +659,7 @@ public class SMB2FileOperations: NSObject, @unchecked Sendable {
             let file = try SMB2FileHandle(forReadingAtPath: path, on: client)
             defer { try? file.close() }
             let fetchedData = try receive()
-            let size = Int64(clamping: try file.fstat().smb2_size)
+            let size = Int64(clamping: try file.initialReadSize)
 
             var range = SMBTransferRange(offset: try file.seek(offset: offset, from: .start), end: size)
             let chunkSize = file.optimizedReadSize

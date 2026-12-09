@@ -220,7 +220,6 @@ final class SMB2LifetimeTests: XCTestCase {
             defer { _ = close(peer); finished.fulfill() }
             do {
                 let opens = [(SMB2_FILE_READ_DATA, SMB2_FILE_NON_DIRECTORY_FILE),
-                             (SMB2_FILE_READ_DATA | SMB2_FILE_READ_ATTRIBUTES, SMB2_FILE_NON_DIRECTORY_FILE),
                              (SMB2_FILE_LIST_DIRECTORY, SMB2_FILE_DIRECTORY_FILE),
                              (SMB2_FILE_WRITE_DATA, SMB2_FILE_NON_DIRECTORY_FILE)]
                 for (access, options) in opens {
@@ -237,12 +236,65 @@ final class SMB2LifetimeTests: XCTestCase {
             } catch { XCTFail("Access check peer: \(error)") }
         }
         defer { client.destroyContext(); wait(for: [finished], timeout: 5) }
-        for includeAttributes in [false, true] {
-            XCTAssertThrowsError(try SMB2FileHandle(forReadingAtPath: "file", includingAttributes: includeAttributes,
-                                                    on: client)) { XCTAssertEqual(($0 as? POSIXError)?.code, .EACCES) }
+        XCTAssertThrowsError(try SMB2FileHandle(forReadingAtPath: "file", on: client)) {
+            XCTAssertEqual(($0 as? POSIXError)?.code, .EACCES)
         }
         XCTAssertThrowsError(try SMB2Directory.read("folder", on: client)) { XCTAssertEqual(($0 as? POSIXError)?.code, .EACCES) }
         XCTAssertThrowsError(try client.resize("file", to: 5)) { XCTAssertEqual(($0 as? POSIXError)?.code, .EACCES) }
+    }
+
+    func testDownloadUsesDataOnlyOpenAndItsReportedLength() async throws {
+        let (client, peer) = try makeClient()
+        let session = SMBSession(client: client, share: "test", encrypted: false, queue: .global())
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { client.destroyContext(); try? FileManager.default.removeItem(at: url) }
+        let server = Task.detached {
+            defer { _ = close(peer) }
+            func reply(to request: Data, body: Data, status: UInt32 = 0) throws {
+                var header = response(for: request)
+                header.put(status, at: 8)
+                var length = UInt32(header.count + body.count).bigEndian
+                try sendAll(peer, withUnsafeBytes(of: &length) { Data($0) } + header + body)
+            }
+            let open = try receivePacket(peer)
+            XCTAssertEqual(open.number(at: 12, UInt16.self), UInt16(SMB2_CREATE.rawValue))
+            guard open.number(at: 88, UInt32.self) == SMB2_FILE_READ_DATA else {
+                try reply(to: open, body: Data([9, 0, 0, 0, 0, 0, 0, 0]), status: UInt32(SMB2_STATUS_ACCESS_DENIED))
+                return
+            }
+            var opened = Data(repeating: 0, count: 88)
+            opened.put(UInt16(89), at: 0)
+            opened.put(UInt32(1), at: 4)
+            opened.put(UInt64(4), at: 48) // EndofFile at OPEN
+            opened.replaceSubrange(64..<80, with: Data(repeating: 1, count: 16))
+            try reply(to: open, body: opened)
+
+            // The underlying file has since grown. A short read must advance to the
+            // remainder of the original four bytes without extending the transfer.
+            for offset in [0, 2] {
+                let read = try receivePacket(peer)
+                XCTAssertEqual(read.number(at: 12, UInt16.self), UInt16(SMB2_READ.rawValue))
+                XCTAssertEqual(read.number(at: 68, UInt32.self), UInt32(4 - offset))
+                XCTAssertEqual(read.number(at: 72, UInt64.self), UInt64(offset))
+                var body = Data(repeating: 0, count: 16)
+                body.put(UInt16(17), at: 0)
+                body[2] = 80
+                body.put(UInt32(2), at: 4)
+                body.append(contentsOf: "abcdef".utf8.dropFirst(offset).prefix(2))
+                try reply(to: read, body: body)
+            }
+            let closeRequest = try receivePacket(peer)
+            XCTAssertEqual(closeRequest.number(at: 12, UInt16.self), UInt16(SMB2_CLOSE.rawValue))
+            var closed = Data(repeating: 0, count: 60)
+            closed.put(UInt16(60), at: 0)
+            try reply(to: closeRequest, body: closed)
+        }
+        try await session.downloadItem(atPath: "backup", to: url) { _, total in
+            XCTAssertEqual(total, 4)
+            return true
+        }
+        try await server.value
+        XCTAssertEqual(try Data(contentsOf: url), Data("abcd".utf8))
     }
 
     func testExpiredDirectoryDeadlineLeavesUnsubmittedRequestAndSessionAlone() throws {
