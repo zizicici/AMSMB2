@@ -1333,6 +1333,7 @@ public class SMB2Manager: NSObject, NSSecureCoding, Codable, NSCopying, CustomRe
      - Note: This operation consists downloading and uploading file.
        Directory copies can return `ENOTSUP` when the server cannot identify the destination
        parent through normalized names or the IDs of its ancestors.
+       Links to regular files copy their target contents and contribute the target size to progress.
 
      - Parameters:
        - atPath: path of file to be copied from.
@@ -1365,6 +1366,7 @@ public class SMB2Manager: NSObject, NSSecureCoding, Codable, NSCopying, CustomRe
 
      Directory copies can return `ENOTSUP` when the server cannot identify the destination
      parent through normalized names or the IDs of its ancestors.
+     Links to regular files copy their target contents and contribute the target size to progress.
 
      - Parameters:
        - atPath: path of file to be copied from.
@@ -1393,6 +1395,7 @@ public class SMB2Manager: NSObject, NSSecureCoding, Codable, NSCopying, CustomRe
 
      Directory copies can return `ENOTSUP` when the server cannot identify the destination
      parent through normalized names or the IDs of its ancestors.
+     Links to regular files copy their target contents and contribute the target size to progress.
 
      - Parameters:
        - atPath: path of file to be copied from.

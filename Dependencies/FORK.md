@@ -117,7 +117,7 @@ read stream).
   data rights directly for reads, uploads, appends, truncation and copy,
   adding `FILE_READ_ATTRIBUTES` when it queries file metadata. When a
   server returns `STATUS_STOPPED_ON_SYMLINK`, the Swift file handle uses
-  `smb2_open_async_with_oplock_or_lease` to resolve relative links. That
+  `smb2_open_async` to resolve relative links. That
   retry can fail if the target ACL denies the extra rights. Extend the
   existing native link-following open to accept an explicit desired-access
   mask and preserve it across each redirected CREATE. Verify that a
