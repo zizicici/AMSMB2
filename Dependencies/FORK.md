@@ -117,8 +117,11 @@ read stream).
   data rights directly for reads, uploads, appends, truncation and copy,
   adding `FILE_READ_ATTRIBUTES` when it queries file metadata. When a
   server returns `STATUS_STOPPED_ON_SYMLINK`, the Swift file handle uses
-  `smb2_open_async` to resolve relative links. That
-  retry can fail if the target ACL denies the extra rights.
+  `smb2_open_async` to resolve relative links. On Samba 4.23.8 with an
+  `acl_xattr` ACL granting only `FILE_READ_DATA`, a direct read of the
+  target succeeded and the relative reparse link returned `ACCESS_DENIED`.
+  The native open API that follows the link accepts POSIX flags and supplies
+  those extra rights on retry.
 - At the same pin, `smb2_getinfo_async` requests `FILE_READ_EA` for
   both `smb2_stat_async` and `smb2_statvfs_async`. For item attributes
   and the initial copy lookup, Swift retries an access denial with a
