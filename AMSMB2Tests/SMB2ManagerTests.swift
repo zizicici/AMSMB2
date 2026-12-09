@@ -552,6 +552,20 @@ class SMB2ManagerTests: XCTestCase, @unchecked Sendable {
         }
     }
     
+    func testAbsoluteSymlinkRoundTripsItsPrintName() async throws {
+        let smb = try XCTUnwrap(SMB2Manager(url: server, credential: credential))
+        try await smb.connectShare(name: share, encrypted: encrypted)
+        let root = folderName(postfix: UUID().uuidString)
+        try await smb.createDirectory(atPath: root)
+        addTeardownBlock { try? await smb.removeItem(atPath: root) }
+        for (index, target) in ["C:/folder/🍉.txt", "//server/share/folder/🍉.txt"].enumerated() {
+            let link = root + "/link-\(index)"
+            try await smb.createSymbolicLink(atPath: link, withDestinationPath: target)
+            let destination = try await smb.destinationOfSymbolicLink(atPath: link)
+            XCTAssertEqual(destination, target.replacingOccurrences(of: "/", with: "\\"))
+        }
+    }
+
     func testCreateSymlinkFailureLeavesNoFile() async throws {
         // createSymbolicLink creates the file first and then sets the
         // reparse data. On a server without reparse-point support the

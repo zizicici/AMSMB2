@@ -32,27 +32,34 @@ final class SMB2WireFormatTests: XCTestCase {
     // MARK: symbolic link reparse buffer
 
     func testSymbolicLinkReparseEncoding() throws {
-        for (target, wireName, isRelative) in [
-            ("target/🍉.txt", #"target\🍉.txt"#, true),
-            ("C:/🍉", #"\??\C:\🍉"#, false),
+        for (target, substituteName, printName, isRelative) in [
+            ("target/🍉.txt", #"target\🍉.txt"#, #"target\🍉.txt"#, true),
+            ("C:/🍉", #"\??\C:\🍉"#, #"C:\🍉"#, false),
+            ("//server/share/🍉", #"\??\UNC\server\share\🍉"#, #"\\server\share\🍉"#, false),
+            ("/🍉", #"\??\\🍉"#, #"\🍉"#, false),
+            (#"\\?\C:\🍉"#, #"\??\C:\🍉"#, #"\\?\C:\🍉"#, false),
+            (#"\\.\C:\🍉"#, #"\??\C:\🍉"#, #"\\.\C:\🍉"#, false),
+            ("é:🍉", "é:🍉", "é:🍉", true),
         ] {
             let blob = try Data(symbolicLinkReparseTarget: target)
-            let name = wireName.data(using: .utf16LittleEndian)!
-            let length = UInt8(name.count)
+            let substitute = try XCTUnwrap(substituteName.data(using: .utf16LittleEndian))
+            let print = try XCTUnwrap(printName.data(using: .utf16LittleEndian))
+            let substituteLength = UInt8(substitute.count)
             let header = Data([
-                0x0C, 0x00, 0x00, 0xA0, 12 + 2 * length, 0, 0, 0,
-                0, 0, length, 0, length, 0, length, 0, isRelative ? 1 : 0, 0, 0, 0,
+                0x0C, 0x00, 0x00, 0xA0, UInt8(12 + substitute.count + print.count), 0, 0, 0,
+                0, 0, substituteLength, 0, substituteLength, 0, UInt8(print.count), 0, isRelative ? 1 : 0, 0, 0, 0,
             ])
-            XCTAssertEqual(blob, header + name + name)
+            XCTAssertEqual(blob, header + substitute + print)
             let decoded = try decodeLink(blob)
-            XCTAssertEqual(decoded.substituteName, wireName)
+            XCTAssertEqual(decoded.substituteName, substituteName)
+            XCTAssertEqual(decoded.printName, printName)
             XCTAssertEqual(decoded.isRelative, isRelative)
-            XCTAssertEqual(try decodeLink(blob + Data(repeating: 0, count: 8)).substituteName, wireName)
+            XCTAssertEqual(try decodeLink(blob + Data(repeating: 0, count: 8)).substituteName, substituteName)
         }
     }
 
     func testSymbolicLinkTargetLimitIncludesTheAbsolutePrefix() throws {
-        let target = "/" + String(repeating: "a", count: 16_375)
+        let target = "/" + String(repeating: "a", count: 16_377)
         XCTAssertEqual(try Data(symbolicLinkReparseTarget: target).count, 65_540)
         let client = try SMB2Client()
         XCTAssertThrowsError(try client.symlink("link", to: target + "a")) {
@@ -60,7 +67,7 @@ final class SMB2WireFormatTests: XCTestCase {
         }
     }
 
-    private func decodeLink(_ data: Data) throws -> (substituteName: String, isRelative: Bool) {
+    private func decodeLink(_ data: Data) throws -> (substituteName: String, printName: String, isRelative: Bool) {
         let context = try XCTUnwrap(smb2_init_context())
         defer { smb2_destroy_context(context) }
         let memory = try XCTUnwrap(smb2_alloc_init(context, MemoryLayout<smb2_reparse_data_buffer>.size))
@@ -73,7 +80,8 @@ final class SMB2WireFormatTests: XCTestCase {
                 throw POSIXError(.EINVAL)
             }
             let link = reparse.pointee.symlink
-            return (String(cString: try XCTUnwrap(link.subname)), link.flags & 1 != 0)
+            return (String(cString: try XCTUnwrap(link.subname)), String(cString: try XCTUnwrap(link.printname)),
+                    link.flags & 1 != 0)
         }
     }
 
