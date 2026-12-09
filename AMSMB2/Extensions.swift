@@ -281,12 +281,15 @@ enum SMB2DownloadDestination {
 
         // A source read can still fail after the remote file was opened and sized.
         var data = length > 0 ? try readChunk(remaining: length) : Data()
-        func copy(write: (Data) throws -> Void) throws -> Int64 {
+        // Return the final size only after the source has been fully copied.
+        func copy(write: (Data) throws -> Void) throws -> Int64? {
             var written: Int64 = 0
             while !data.isEmpty {
                 try write(data)
                 written += Int64(data.count)
-                guard progress?(written, length) != false, written < length else { break }
+                let shouldContinue = progress?(written, length)
+                if written == length { break }
+                if shouldContinue == false { return nil }
                 data = try readChunk(remaining: length - written)
             }
             return written
@@ -314,7 +317,7 @@ extension URL {
         return try parts.url.unwrap()
     }
 
-    func writeDownloadedFile(_ copy: ((Data) throws -> Void) throws -> Int64) throws {
+    func writeDownloadedFile(_ copy: ((Data) throws -> Void) throws -> Int64?) throws {
         let file = try withUnsafeFileSystemRepresentation {
             try FileDescriptor.open($0.unwrap(), .writeOnly, options: [.create, .closeOnExec],
                                     permissions: [.ownerReadWrite, .groupReadWrite, .otherReadWrite])
@@ -327,7 +330,7 @@ extension URL {
             let handle = FileHandle(fileDescriptor: file.rawValue, closeOnDealloc: false)
             let written = try copy { try handle.write(contentsOf: $0) }
             // Preserve links to this inode. A mounted SMB path can refer to our source.
-            if info.st_mode & S_IFMT == S_IFREG, info.st_size > written {
+            if let written, info.st_mode & S_IFMT == S_IFREG, info.st_size > written {
                 try handle.truncate(atOffset: UInt64(written))
             }
         }

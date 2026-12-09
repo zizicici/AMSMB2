@@ -557,7 +557,7 @@ extension SMB2Manager {
      - Parameters:
        - at: url of a local file to be uploaded from.
        - toPath: path of new file to be uploaded to.
-       - overwrite: if `true`, replaces the file when it already exists at destination.
+       - overwrite: if `true`, replaces the file in place. Stopping progress before completion preserves its unwritten tail.
        - progress: reports progress of written bytes count so far.
            User must return `true` if they want to continuing or `false` to abort copying.
        - completionHandler: closure will be run after uploading is completed.
@@ -575,7 +575,7 @@ extension SMB2Manager {
     /**
      Downloads file contents to a local url. With reporting progress per negotiated I/O chunk.
 
-     - Note: if a file already exists on given url, This function will overwrite to that url.
+     - Note: An existing destination is overwritten in place. Stopping progress before completion preserves its unwritten tail.
 
      - Note: given url must be local file url otherwise it will throw error.
 

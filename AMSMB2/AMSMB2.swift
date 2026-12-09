@@ -26,8 +26,9 @@ import SystemPackage
 ///
 /// Local upload and download URLs accept an empty host, `localhost`, the
 /// configured system hostname, or a numeric loopback address.
-/// Uploads and downloads replace existing files in place. After a transfer error,
-/// a partially written destination can contain new bytes followed by its original tail.
+/// Uploads and downloads replace existing files in place. If the progress closure stops
+/// a transfer before completion, an existing destination keeps its unwritten tail.
+/// After a transfer error, a partially written destination can also retain its original tail.
 ///
 /// - Warning: The `Codable` and `NSSecureCoding` conformances serialize the
 ///   password in plaintext. Do not persist encoded managers to disk or logs;
@@ -1450,7 +1451,7 @@ public class SMB2Manager: NSObject, NSSecureCoding, Codable, NSCopying, CustomRe
      - Parameters:
        - at: url of a local file to be uploaded from.
        - toPath: path of file to be uploaded to.
-       - overwrite: if `true`, an existing file at `toPath` will be truncated and replaced.
+       - overwrite: if `true`, replaces the file in place. Stopping progress before completion preserves its unwritten tail.
        - progress: reports progress of written bytes count so far.
            User must return `true` if they want to continuing or `false` to abort copying.
        - completionHandler: closure will be run after uploading is completed.
@@ -1463,17 +1464,22 @@ public class SMB2Manager: NSObject, NSSecureCoding, Codable, NSCopying, CustomRe
     ) {
         with(completionHandler: completionHandler) { client in
             let url = try url.localFileURLForTransfer()
-            guard try url.checkResourceIsReachable(),
-                  let stream = InputStream(url: url)
-            else {
-                throw POSIXError(
-                    .ioError,
-                    description:
-                    "Could not create Stream from given URL, or given URL is not a local file."
-                )
+            guard try url.checkResourceIsReachable() else {
+                throw POSIXError(.ioError, description: "Could not open the local upload source.")
             }
-
-            try self.write(client: client, from: stream, toPath: toPath, overwrite: overwrite, progress: progress)
+            let source = try url.withUnsafeFileSystemRepresentation {
+                try FileDescriptor.open($0.unwrap(), .readOnly, options: .closeOnExec)
+            }
+            try source.closeAfter {
+                try self.write(client: client, toPath: toPath, overwrite: overwrite, progress: progress, read: { buffer in
+                    try buffer.withUnsafeMutableBytes { try source.read(into: $0) }
+                }, atEnd: { written in
+                    // Use the open source itself: its name may have been replaced during the upload.
+                    var info = stat()
+                    return fstat(source.rawValue, &info) == 0 && info.st_mode & S_IFMT == S_IFREG &&
+                        info.st_size > 0 && UInt64(info.st_size) == written
+                })
+            }
         }
     }
 
@@ -1509,7 +1515,7 @@ public class SMB2Manager: NSObject, NSSecureCoding, Codable, NSCopying, CustomRe
      - Parameters:
        - at: url of a local file to be uploaded from.
        - toPath: path of file to be uploaded to.
-       - overwrite: if `true`, an existing file at `toPath` will be truncated and replaced.
+       - overwrite: if `true`, replaces the file in place. Stopping progress before completion preserves its unwritten tail.
        - progress: reports progress of written bytes count so far.
            User must return `true` if they want to continuing or `false` to abort copying.
 
@@ -1529,7 +1535,7 @@ public class SMB2Manager: NSObject, NSSecureCoding, Codable, NSCopying, CustomRe
     /**
      Downloads file contents to a local url. With reporting progress per negotiated I/O chunk.
 
-     - Note: if a file already exists on given url, This function will overwrite to that url.
+     - Note: An existing destination is overwritten in place. Stopping progress before completion preserves its unwritten tail.
 
      - Note: given url must be local file url otherwise it will throw error.
 
@@ -1555,7 +1561,7 @@ public class SMB2Manager: NSObject, NSSecureCoding, Codable, NSCopying, CustomRe
     /**
      Downloads file contents to a local url. With reporting progress per negotiated I/O chunk.
 
-     - Note: if a file already exists on given url, This function will overwrite to that url.
+     - Note: An existing destination is overwritten in place. Stopping progress before completion preserves its unwritten tail.
 
      - Note: given url must be local file url otherwise it will throw error.
 
@@ -1900,41 +1906,51 @@ extension SMB2Manager {
 
     func write(
         client: SMB2Client, from stream: InputStream, toPath: String,
-        offset: Int64? = nil, overwrite: Bool = false, chunkSize: Int = 0, progress: WriteProgressHandler
+        offset: Int64? = nil, chunkSize: Int = 0, progress: WriteProgressHandler
+    ) throws {
+        try stream.withOpenStream {
+            try write(client: client, toPath: toPath, offset: offset, chunkSize: chunkSize,
+                      progress: progress, read: stream.read(into:))
+        }
+    }
+
+    private func write(
+        client: SMB2Client, toPath: String, offset: Int64? = nil, overwrite: Bool = false,
+        chunkSize: Int = 0, progress: WriteProgressHandler, read: (inout Data) throws -> Int,
+        atEnd: (UInt64) -> Bool = { _ in false }
     ) throws {
         let chunkSize = min(chunkSize > 0 ? chunkSize : SMB2FileHandle.optimizedWriteSize(on: client), 16 << 20)
-        try stream.withOpenStream {
-            // File streams can open successfully and only report a source error on their first read.
-            var buffer = Data(count: chunkSize)
-            var count = try stream.read(into: &buffer)
-            let file: SMB2FileHandle
-            if offset != nil {
-                file = try SMB2FileHandle(forWritingAtPath: toPath, on: client)
-            } else if overwrite {
-                file = try SMB2FileHandle(forWritingOrCreatingAtPath: toPath, on: client)
-            } else {
-                file = try SMB2FileHandle(forCreatingIfNotExistsAtPath: toPath, on: client)
-            }
-            defer { try? file.close() }
-            if let offset { try file.resize(to: UInt64(offset)) }
-
-            var totalWritten: UInt64 = 0
-            while count > 0 {
-                let written = try file.write(toAbsoluteOffset: UInt64(offset ?? 0) + totalWritten, data: buffer.prefix(count))
-                totalWritten += UInt64(written)
-                if let shouldContinue = progress?(Int64(totalWritten)), !shouldContinue {
-                    break
-                }
-                count = try stream.read(into: &buffer)
-            }
-            // The local source can be another name for this remote file.
-            // Remove an old tail only after consuming the source or stopping at the caller's request.
-            if overwrite {
-                try file.resize(to: totalWritten)
-            }
-            try file.fsync()
-            try file.close(requireAcknowledgement: true)
+        // The first read can still fail after opening the source.
+        var buffer = Data(count: chunkSize)
+        var count = try read(&buffer)
+        let file: SMB2FileHandle
+        if offset != nil {
+            file = try SMB2FileHandle(forWritingAtPath: toPath, on: client)
+        } else if overwrite {
+            file = try SMB2FileHandle(forWritingOrCreatingAtPath: toPath, on: client)
+        } else {
+            file = try SMB2FileHandle(forCreatingIfNotExistsAtPath: toPath, on: client)
         }
+        defer { try? file.close() }
+        if let offset { try file.resize(to: UInt64(offset)) }
+
+        var totalWritten: UInt64 = 0
+        var complete = true
+        while count > 0 {
+            let written = try file.write(toAbsoluteOffset: UInt64(offset ?? 0) + totalWritten, data: buffer.prefix(count))
+            totalWritten += UInt64(written)
+            if progress?(Int64(totalWritten)) == false {
+                complete = atEnd(totalWritten)
+                break
+            }
+            count = try read(&buffer)
+        }
+        // An unwritten tail can also belong to the source through another name.
+        if overwrite, complete {
+            try file.resize(to: totalWritten)
+        }
+        try file.fsync()
+        try file.close(requireAcknowledgement: true)
     }
 }
 
