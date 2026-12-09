@@ -418,6 +418,22 @@ final class SMB2RegressionTests: XCTestCase {
         }
     }
 
+    func testCompletedDownloadTrimsATailAppendedDuringTransfer() throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: url) }
+        try Data("old".utf8).write(to: url)
+        try url.writeDownloadedFile { write in
+            try write(Data("ab".utf8))
+            let appender = try FileHandle(forWritingTo: url)
+            defer { try? appender.close() }
+            _ = try appender.seekToEnd()
+            try appender.write(contentsOf: Data("extra".utf8))
+            try write(Data("cd".utf8))
+            return 4
+        }
+        XCTAssertEqual(try Data(contentsOf: url), Data("abcd".utf8))
+    }
+
     func testMemoryDownloadCollectsShortReadsUntilEOFOrProgressStops() throws {
         for keepReading in [true, false] {
             var chunks = [Data([1, 2]), Data([3]), Data()].makeIterator()

@@ -318,20 +318,24 @@ extension URL {
                                     permissions: [.ownerReadWrite, .groupReadWrite, .otherReadWrite])
         }
         try file.closeAfter {
-            var info = stat()
-            guard fstat(file.rawValue, &info) == 0 else {
-                throw POSIXError(Errno(rawValue: errno), description: nil)
+            func fileInfo() throws -> stat {
+                var info = stat()
+                guard fstat(file.rawValue, &info) == 0 else {
+                    throw POSIXError(Errno(rawValue: errno), description: nil)
+                }
+                return info
             }
+            let type = try fileInfo().st_mode & S_IFMT
             let handle = FileHandle(fileDescriptor: file.rawValue, closeOnDealloc: false)
             let written = try copy { data in
-                if info.st_mode & S_IFMT == S_IFIFO {
+                if type == S_IFIFO {
                     try handle.writeToFIFO(data)
                 } else {
                     try handle.write(contentsOf: data)
                 }
             }
             // Preserve links to this inode. A mounted SMB path can refer to our source.
-            if let written, info.st_mode & S_IFMT == S_IFREG, info.st_size > written {
+            if let written, type == S_IFREG, try fileInfo().st_size > written {
                 try handle.truncate(atOffset: UInt64(written))
             }
         }
