@@ -474,12 +474,7 @@ public class SMB2FileOperations: NSObject, @unchecked Sendable {
      */
     open func removeFile(atPath path: String, completionHandler: SimpleCompletionHandler) {
         with(onNativeOwner: true, completionHandler: completionHandler) { client in
-            do {
-                try client.unlink(path)
-            } catch POSIXError.ENOLINK {
-                // Try to remove file as a symbolic link.
-                try client.unlink(path, type: .link)
-            }
+            try client.unlink(path)
         }
     }
 

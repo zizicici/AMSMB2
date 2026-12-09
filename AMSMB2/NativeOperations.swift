@@ -186,16 +186,13 @@ extension SMB2Client {
         }
     }
 
-    func unlink(_ path: String, type: smb2_stat_64.ResourceType = .file) throws {
+    func unlink(_ path: String) throws {
         try path.validateCString()
-        switch type {
-        case .directory:
-            throw POSIXError(.invalidArgument, description: "Use rmdir() to delete a directory.")
-        case .file:
+        do {
             try async_await { context, cbPtr -> Int32 in
                 smb2_unlink_async(context, path.trimmedPath, SMB2Client.generic_handler, cbPtr)
             }
-        case .link:
+        } catch POSIXError.ENOLINK {
             let file = try SMB2FileHandle(
                 path: path, desiredAccess: [.delete, .fileReadAttributes], shareAccess: [.read, .write, .delete],
                 createDisposition: .open, createOptions: .openReparsePoint, on: self
@@ -203,8 +200,6 @@ extension SMB2Client {
             defer { try? file.close() }
             guard try file.fstat().resourceType == .link else { throw POSIXError(.ESTALE) }
             try file.deleteAndClose()
-        default:
-            preconditionFailure("Not supported file type.")
         }
     }
 
