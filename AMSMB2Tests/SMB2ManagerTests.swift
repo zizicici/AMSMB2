@@ -1524,6 +1524,44 @@ class SMB2ManagerTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(Set(contents.compactMap(\.name)), ["source", "copy0", "copy1"])
     }
 
+    func testNestedDirectoryCopyKeepsFileProgressOrderAndClosesOnStop() async throws {
+        let smb = try XCTUnwrap(SMB2Manager(url: server, credential: credential))
+        try await smb.connectShare(name: share, encrypted: encrypted)
+        let root = folderName(postfix: UUID().uuidString)
+        let source = root + "/source"
+        try await smb.createDirectory(atPath: root)
+        addTeardownBlock { try? await smb.removeItem(atPath: root) }
+        for directory in [source, source + "/nested", source + "/nested/deep", source + "/empty"] {
+            try await smb.createDirectory(atPath: directory)
+        }
+        let files: [(String, Data)] = [
+            ("file", Data([1])), ("nested/file", Data([2, 2])), ("nested/deep/file", Data([3, 3, 3])),
+        ]
+        for (path, data) in files {
+            try await smb.write(data: data, toPath: source + "/" + path, progress: nil)
+        }
+
+        for stop in [false, true] {
+            let destination = root + (stop ? "/partial" : "/complete")
+            let expected: [Int64] = stop ? [1, 3] : [1, 3, 6]
+            let progressCount = ManagedAtomic(0)
+            try await smb.copyItem(atPath: source, toPath: destination, recursive: true) { copied, total in
+                let index = progressCount.loadThenWrappingIncrement(ordering: .relaxed)
+                XCTAssertEqual(total, 6)
+                if index < expected.count { XCTAssertEqual(copied, expected[index]) }
+                return index + 1 < expected.count || !stop
+            }
+            XCTAssertEqual(progressCount.load(ordering: .relaxed), expected.count)
+            let contents = try await smb.contentsOfDirectory(atPath: destination, recursive: true)
+            XCTAssertEqual(contents.filter(\.isRegularFile).count, expected.count)
+            for (path, data) in files.prefix(expected.count) {
+                let actual = try await smb.contents(atPath: destination + "/" + path)
+                XCTAssertEqual(actual, data)
+            }
+            try await smb.removeItem(atPath: destination)
+        }
+    }
+
     func testCopyDirectoryWithVerifiedAncestors() async throws {
         let smb = SMB2Manager(url: server, credential: credential)!
         try await smb.connectShare(name: share, encrypted: encrypted)

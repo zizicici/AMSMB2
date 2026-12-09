@@ -97,27 +97,39 @@ extension SMB2Directory {
         transform: (String, SMB2DirectoryEntry) throws -> T
     ) throws -> [T] {
         var contents = [T]()
-        var pending = [""]
-        while let parent = pending.popLast() {
+        try walk(client: client, path: path, recursive: recursive, root: root, initial: ()) { _, relativePath, entry in
+            contents.append(try transform(relativePath, entry))
+        }
+        return contents
+    }
+
+    /// The state returned for a directory entry is passed back when visiting that directory's children.
+    static func walk<Node>(
+        client: SMB2Client, path: String, recursive: Bool, root: SMB2FileHandle?, initial: Node,
+        visit: (Node, String, SMB2DirectoryEntry) throws -> Node
+    ) throws {
+        var count = 0
+        var pending = [(path: "", node: initial)]
+        while let (parent, node) = pending.popLast() {
             let current = parent.isEmpty ? path : path.appendingPath(parent, isDirectory: true)
             if recursive {
-                try Self.checkRecursiveListingBudget(entries: contents.count, pathUTF16Count: current.utf16.count)
+                try Self.checkRecursiveListingBudget(entries: count, pathUTF16Count: current.utf16.count)
             }
-            let maxEntries = recursive ? Self.recursiveListingMaxEntries - contents.count : nil
+            let maxEntries = recursive ? Self.recursiveListingMaxEntries - count : nil
             let entries: [SMB2DirectoryEntry]
             if parent.isEmpty, let root {
                 entries = try read(root, on: client, maxEntries: maxEntries)
             } else {
                 entries = try read(current.trimmedPath, on: client, maxEntries: maxEntries)
             }
-            var subdirectories = [String]()
+            var subdirectories = [(path: String, node: Node)]()
             for entry in entries where entry.name != "." && entry.name != ".." {
                 let relativePath = parent.isEmpty ? entry.name : parent + "/" + entry.name
-                contents.append(try transform(relativePath, entry))
-                if recursive, entry.st.isDirectory { subdirectories.append(relativePath) }
+                let child = try visit(node, relativePath, entry)
+                count += 1
+                if recursive, entry.st.isDirectory { subdirectories.append((relativePath, child)) }
             }
             pending.append(contentsOf: subdirectories.reversed())
         }
-        return contents
     }
 }
