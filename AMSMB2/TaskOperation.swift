@@ -11,9 +11,10 @@ final class SMBTaskOperation: @unchecked Sendable {
     private let lock = NSLock()
     private var cancelled = false
     private enum Phase {
-        case waiting, queued(@Sendable () -> Void), submitted, complete
+        // Only a queued operation can complete its continuation directly on cancellation.
+        case noEarlyCompletion, queued(@Sendable () -> Void), complete
     }
-    private var phase: Phase = .waiting
+    private var phase: Phase = .noEarlyCompletion
 
     private func enqueue(onCancel: @escaping @Sendable () -> Void) -> Bool {
         lock.withLock {
@@ -63,7 +64,7 @@ final class SMBTaskOperation: @unchecked Sendable {
     func submitting() throws {
         try lock.withLock {
             guard !cancelled else { throw CancellationError() }
-            phase = .submitted
+            phase = .noEarlyCompletion
         }
     }
 
