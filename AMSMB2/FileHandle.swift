@@ -191,6 +191,7 @@ final class SMB2FileHandle: @unchecked Sendable {
 
     func close(requireAcknowledgement: Bool = false, since start: TimeInterval? = nil) throws {
         try client.withLockedContext { context in
+            client.prefetchedReads?.removeValue(forKey: ObjectIdentifier(self))
             guard let handle = self.handle else { return }
             if let start { try client.checkDeadline(since: start) }
             self.handle = nil

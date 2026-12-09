@@ -151,6 +151,29 @@ class SMB2ManagerTests: XCTestCase, @unchecked Sendable {
         XCTAssertNil(end)
     }
 
+    func testClosingSessionReleasesBufferedReadsWhileTheStreamIsRetained() async throws {
+        let manager = try XCTUnwrap(SMB2Manager(url: server, credential: credential))
+        try await manager.connectShare(name: share, encrypted: encrypted)
+        let path = UUID().uuidString
+        let size = 9 << 20
+        try await manager.write(data: Data(repeating: 7, count: size), toPath: path, progress: nil)
+        addTeardownBlock { try? await manager.removeFile(atPath: path) }
+
+        for graceful in [true, false] {
+            let session = try await manager.openSession(name: share, encrypted: encrypted)
+            let stream: AsyncThrowingStream<Data, any Error> = session.contents(atPath: path)
+            var iterator = stream.makeAsyncIterator()
+            let first = try await iterator.next()
+            XCTAssertLessThan(try XCTUnwrap(first?.count), size)
+            try await session.echo() // The queued read-ahead has finished.
+            XCTAssertEqual(session.client.withLockedContext { _ in session.client.prefetchedReads?.count }, 1)
+            try await session.close(gracefully: graceful)
+            withExtendedLifetime(stream) {
+                XCTAssertNil(session.client.withLockedContext { _ in session.client.prefetchedReads })
+            }
+        }
+    }
+
     func testDrainingSessionRejectsStreamPullWhileNativeQueueIsBusy() async throws {
         let manager = try XCTUnwrap(SMB2Manager(url: server, credential: credential))
         try await manager.connectShare(name: share, encrypted: encrypted)

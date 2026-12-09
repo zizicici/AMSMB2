@@ -175,31 +175,37 @@ enum SMBFileTransfer {
 
 /// The stream's serial queue owns the file handle, offset and terminal state.
 final class SMB2StreamReadCursor: @unchecked Sendable {
-    // The native queue fills and consumes this slot in submission order.
+    // The native queue owns the speculative READ. Keep its error for the next
+    // pull; the connection owns the bytes so teardown can release them.
     private final class ReadAhead: @unchecked Sendable {
-        private var result: Result<Data, any Error>?
+        private let fileID: ObjectIdentifier
+        private var failure: (any Error)?
 
         init(file: SMB2FileHandle, range: SMBTransferRange, on session: SMBSession) {
+            fileID = ObjectIdentifier(file)
             let task = SMBTaskOperation.current
             session.client.enqueueNative { [weak self, weak session] in
                 guard let self, let session, (try? session.begin()) != nil else { return }
                 defer { session.operations.leave() }
                 if let task, (try? task.check()) == nil { return }
                 let length = range.nextLength(upTo: file.streamReadSize(at: range.offset))
-                result = Result { try file.read(length: length) }
+                do {
+                    let bytes = try file.read(length: length)
+                    // A speculative EOF is checked again on demand in case the file grew.
+                    session.client.prefetchedReads?[fileID] = bytes.isEmpty ? nil : bytes
+                } catch { failure = error }
             }
         }
 
         func consume(on client: SMB2Client) throws -> Data? {
-            try client.withLockedContext { context in
-                guard let result else { return nil }
+            try client.withLockedContext { _ in
+                let bytes = client.prefetchedReads?.removeValue(forKey: fileID)
+                guard bytes != nil || failure != nil else { return nil }
                 // Commit delivery against cancellation just as a demanded READ would.
                 try SMBTaskOperation.current?.submitting()
-                let bytes = try result.get()
-                guard context != nil else { throw POSIXError(.ENOTCONN) }
+                if let failure { throw failure }
                 try client.cancellation.check()
-                // The file may have grown since a speculative EOF. Retry it on demand.
-                return bytes.isEmpty ? nil : bytes
+                return bytes
             }
         }
     }

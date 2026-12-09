@@ -23,6 +23,9 @@ extension FileDescriptor {
 /// Provides synchronous operation on SMB2
 final class SMB2Client: @unchecked Sendable {
     private var context: UnsafeMutablePointer<smb2_context>?
+    // Native-queue owned. A successful final reply can outlive its transport;
+    // clearing the store also prevents that reply from buffering new bytes.
+    var prefetchedReads: [ObjectIdentifier: Data]? = [:]
     private let owner = DispatchQueue(label: "AMSMB2.context")
     private let ownerKey = DispatchSpecificKey<Void>()
     private let interrupt: SMBPollInterrupt
@@ -158,6 +161,7 @@ final class SMB2Client: @unchecked Sendable {
 
     private func destroyOnOwner() {
         interrupt.finish()
+        prefetchedReads = nil
         guard let context else { return }
         self.context = nil
         smb2_destroy_context(context)
