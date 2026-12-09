@@ -1053,15 +1053,12 @@ public class SMB2Manager: NSObject, NSSecureCoding, Codable, NSCopying, CustomRe
             defer { try? file.close() }
             let size = Int64(clamping: try file.fstat().smb2_size)
 
-            var shouldContinue = true
-            try file.seek(offset: offset, from: .start)
-            while shouldContinue {
-                let offset = try file.seek(offset: 0, from: .current)
-                let data = try file.read()
-                if data.isEmpty {
-                    break
-                }
-                shouldContinue = fetchedData(offset, size, data)
+            var position = try file.seek(offset: offset, from: .start)
+            let chunkSize = Int64(file.optimizedReadSize)
+            while position < size {
+                let data = try file.read(length: Int(min(chunkSize, size - position)))
+                guard !data.isEmpty, fetchedData(position, size, data) else { break }
+                position += Int64(data.count)
             }
         }
     }
@@ -1868,14 +1865,14 @@ extension SMB2Manager {
         let size = Int64(clamping: try fileRead.fstat().smb2_size)
         let fileWrite = try SMB2FileHandle(forCreatingIfNotExistsAtPath: toPath, on: client)
         defer { try? fileWrite.close() }
-        // EOF ("copied everything") and a progress cancellation must be told
-        // apart: returning nil on EOF made the recursive copier stop after
-        // the first file while reporting success.
+        let chunkSize = Int64(fileRead.optimizedReadSize)
         var cancelled = false
         var written: Int64 = 0
-        while true {
-            let data = try fileRead.read()
-            if data.isEmpty { break }
+        while written < size {
+            let data = try fileRead.read(length: Int(min(chunkSize, size - written)))
+            guard !data.isEmpty else {
+                throw POSIXError(.ioError, description: "The remote file ended before its reported size.")
+            }
             written += Int64(try fileWrite.write(toAbsoluteOffset: UInt64(written), data: data))
             if progress?(written, size) == false {
                 cancelled = true
