@@ -183,7 +183,6 @@ public class SMB2Manager: SMB2FileOperations, NSSecureCoding, Codable, NSCopying
         var displayURL = URLComponents(url: url, resolvingAgainstBaseURL: true)
         displayURL?.password = nil
         c.append((label: "url", value: displayURL?.url?.absoluteString ?? url.host ?? ""))
-        c.append((label: "isConnected", value: (state?.client.isActive ?? false)))
         c.append((label: "timeout", value: timeout))
         if !credentials.domain.isEmpty { c.append((label: "domain", value: credentials.domain)) }
         if !credentials.workstation.isEmpty { c.append((label: "workstation", value: credentials.workstation)) }
