@@ -385,16 +385,13 @@ private extension FileHandle {
         defer { pthread_sigmask(SIG_SETMASK, &previous, nil) }
         var pending = sigset_t()
         guard sigpending(&pending) == 0 else { throw POSIXError(Errno(rawValue: errno), description: nil) }
-        // Leave a caller's pre-existing blocked or pending signal alone.
-        if sigismember(&previous, SIGPIPE) == 0, sigismember(&pending, SIGPIPE) == 0 {
-            do {
-                try write(contentsOf: data)
-            } catch {
+        // Even a successful short write can generate SIGPIPE if the reader disappears.
+        // Drain a newly pending signal before restoring the caller's original signal mask.
+        defer {
+            if sigismember(&pending, SIGPIPE) == 0 {
                 var zero = timespec()
                 while sigtimedwait(&pipeSignal, nil, &zero) == -1 && errno == EINTR {}
-                throw error
             }
-            return
         }
         #endif
         try write(contentsOf: data)
