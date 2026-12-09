@@ -1319,6 +1319,46 @@ class SMB2ManagerTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(attribs.fileSize, Int64(data.count))
     }
 
+    func testDirectoryCopyKeepsBothRootsOpenUntilItFinishes() async throws {
+        let smb = try XCTUnwrap(SMB2Manager(url: server, credential: credential))
+        let peer = try XCTUnwrap(SMB2Manager(url: server, credential: credential))
+        try await smb.connectShare(name: share, encrypted: encrypted)
+        try await peer.connectShare(name: share, encrypted: encrypted)
+        let peerClient = try XCTUnwrap(peer.client)
+        let root = folderName(postfix: UUID().uuidString)
+        let source = root + "/source"
+        let destination = root + "/copy"
+        try await smb.createDirectory(atPath: root)
+        addTeardownBlock { try? await smb.removeItem(atPath: root) }
+        try await smb.createDirectory(atPath: source)
+        try await smb.write(data: Data([7]), toPath: source + "/child", progress: nil)
+
+        @Sendable func openForRename(_ path: String) throws {
+            let handle = try SMB2FileHandle(path: path, desiredAccess: .delete, shareAccess: [.read, .write, .delete],
+                                            createDisposition: .open, createOptions: .directoryFile, on: peerClient)
+            try handle.close()
+        }
+        try openForRename(source)
+        let checkedRoots = expectation(description: "Both roots reject delete access while copying")
+        try await smb.copyItem(atPath: source, toPath: destination, recursive: true) { _, _ in
+            for path in [source, destination] {
+                do {
+                    try openForRename(path)
+                    XCTFail("The copy must keep the root open: \(path)")
+                } catch {
+                    XCTAssertEqual((error as? POSIXError)?.code, .ETXTBSY)
+                }
+            }
+            checkedRoots.fulfill()
+            return true
+        }
+        await fulfillment(of: [checkedRoots], timeout: 1)
+        try openForRename(source)
+        try openForRename(destination)
+        let actual = try await smb.contents(atPath: destination + "/child")
+        XCTAssertEqual(actual, Data([7]))
+    }
+
     func testCopyStopsBetweenFilesWhenProgressStopsOnTheLastChunk() async throws {
         let smb = try XCTUnwrap(SMB2Manager(url: server, credential: credential))
         try await smb.connectShare(name: share, encrypted: encrypted)

@@ -12,16 +12,8 @@ struct SMB2CopyDirectory {
         return overflow ? .max : sum
     }
 
-    private static func prepare(from path: String, to destination: String, on client: SMB2Client,
-                                recursive: Bool, countBytes: Bool) throws -> (entries: [Entry], total: Int64) {
-        let sourceParts = path.smbPathComponents
-        let destinationParts = destination.smbPathComponents
-        if contains(sourceParts, destinationParts), !destinationParts.dropFirst(sourceParts.count).contains("..") {
-            throw POSIXError(.EINVAL)
-        }
-        let source = try SMB2FileHandle(path: path, desiredAccess: [.listDirectory, .fileReadAttributes],
-                                        shareAccess: .read, createDisposition: .open, createOptions: .directoryFile, on: client)
-        defer { try? source.close() }
+    private static func prepare(from path: String, source: SMB2FileHandle, to destination: String, on client: SMB2Client,
+                                recursive: Bool, countBytes: Bool) throws -> (entries: [Entry], total: Int64, root: SMB2FileHandle?) {
         let sourceID = try source.fstat().smb2_ino
         let parentPath = destination.trimmedPath.pathComponents.dirName
         // A data/traverse access bit makes the no-delete-sharing reservation effective.
@@ -51,19 +43,30 @@ struct SMB2CopyDirectory {
             }
             return Entry(path: relativePath, isDirectory: entry.st.isDirectory)
         }
-        if parentPath.isEmpty, parentID != 0, sourceID != 0 {
-            try client.mkdir(destination)
-            return (entries, total)
+        // The traversal lists the direct children first. Use access needed by the first child's CREATE.
+        let access: SMB2FileHandle.Access? = entries.first.map { $0.isDirectory ? .addSubdirectory : .addFile }
+        if !parentPath.isEmpty || parentID == 0 || sourceID == 0 {
+            if let sourceName = try metadata({ try source.normalizedDirectoryPath() }),
+               let parentName = try metadata({ try parent.normalizedDirectoryPath() }) {
+                if contains(sourceName, parentName) { throw POSIXError(.EINVAL) }
+            } else {
+                let root = try createWithVerifiedAncestors(destination, parentPath: parentPath, parentID: parentID,
+                                                           sourceID: sourceID, on: client, access: access)
+                return (entries, total, root)
+            }
         }
-        if let sourceName = try metadata({ try source.normalizedDirectoryPath() }),
-           let parentName = try metadata({ try parent.normalizedDirectoryPath() }) {
-            if contains(sourceName, parentName) { throw POSIXError(.EINVAL) }
-            try client.mkdir(destination)
-        } else {
-            try createWithVerifiedAncestors(destination, parentPath: parentPath, parentID: parentID,
-                                            sourceID: sourceID, on: client)
+        return (entries, total, try createDestination(destination, on: client, access: access))
+    }
+
+    private static func createDestination(_ path: String, on client: SMB2Client,
+                                          access: SMB2FileHandle.Access?) throws -> SMB2FileHandle? {
+        guard let access else {
+            try client.mkdir(path)
+            return nil
         }
-        return (entries, total)
+        // Hold the newly created root in place while child paths are opened.
+        return try SMB2FileHandle(path: path, desiredAccess: access, shareAccess: [.read, .write],
+                                  createDisposition: .create, createOptions: .directoryFile, on: client)
     }
 
     static func contains(_ source: [String], _ candidate: [String]) -> Bool {
@@ -81,8 +84,10 @@ struct SMB2CopyDirectory {
 
     /// Legacy servers can establish ancestry with the ID returned for '..' on each directory
     /// handle. Keep the checked path components open until the destination CREATE finishes.
+    @discardableResult
     static func createWithVerifiedAncestors(_ destination: String, parentPath: String, parentID: UInt64,
-                                            sourceID: UInt64, on client: SMB2Client) throws {
+                                            sourceID: UInt64, on client: SMB2Client,
+                                            access: SMB2FileHandle.Access? = nil) throws -> SMB2FileHandle? {
         guard sourceID != 0, parentID != 0 else { throw POSIXError(.notSupported, description: nil) }
         var pins: [SMB2FileHandle] = []
         defer { for file in pins.reversed() { try? file.close() } }
@@ -106,7 +111,7 @@ struct SMB2CopyDirectory {
             previousID = stat.smb2_ino
         }
         guard previousID == parentID else { throw POSIXError(.ESTALE) }
-        try client.mkdir(destination)
+        return try createDestination(destination, on: client, access: access)
     }
 
     private static func parentDirectoryID(of file: SMB2FileHandle) throws -> UInt64? {
@@ -145,22 +150,34 @@ extension SMB2CopyDirectory {
             return
         }
 
-        let (entries, total) = try prepare(from: path, to: toPath, on: client,
-                                           recursive: recursive, countBytes: progress != nil)
-        var copied: Int64 = 0
-        for entry in entries {
-            let destination = toPath.appendingPath(entry.path)
-            if entry.isDirectory {
-                try client.mkdir(destination)
-            } else {
-                let fileProgress: SMB2FileOperations.ReadProgressHandler = progress.map { report in
-                    { @Sendable [copied] bytes, _ in report(SMB2CopyDirectory.addBytes(copied, bytes), total) }
+        let sourceParts = path.smbPathComponents
+        let destinationParts = toPath.smbPathComponents
+        if contains(sourceParts, destinationParts), !destinationParts.dropFirst(sourceParts.count).contains("..") {
+            throw POSIXError(.EINVAL)
+        }
+        // The copy opens children by path. Prevent a rename of the listed root until it finishes.
+        let root = try SMB2FileHandle(path: path, desiredAccess: [.listDirectory, .fileReadAttributes],
+                                      shareAccess: .read, createDisposition: .open, createOptions: .directoryFile, on: client)
+        defer { try? root.close() }
+        let (entries, total, destinationRoot) = try prepare(from: path, source: root, to: toPath, on: client,
+                                                            recursive: recursive, countBytes: progress != nil)
+        guard let destinationRoot else { return }
+        try destinationRoot.withAcknowledgedClose {
+            var copied: Int64 = 0
+            for entry in entries {
+                let destination = toPath.appendingPath(entry.path)
+                if entry.isDirectory {
+                    try client.mkdir(destination)
+                } else {
+                    let fileProgress: SMB2FileOperations.ReadProgressHandler = progress.map { report in
+                        { @Sendable [copied] bytes, _ in report(SMB2CopyDirectory.addBytes(copied, bytes), total) }
+                    }
+                    let source = try SMB2FileHandle(forReadingAtPath: path.appendingPath(entry.path), on: client)
+                    defer { try? source.close() }
+                    guard let bytes = try copyFile(client: client, from: source, to: destination,
+                                                   serverSide: serverSide, progress: fileProgress) else { return }
+                    copied = SMB2CopyDirectory.addBytes(copied, bytes)
                 }
-                let source = try SMB2FileHandle(forReadingAtPath: path.appendingPath(entry.path), on: client)
-                defer { try? source.close() }
-                guard let bytes = try copyFile(client: client, from: source, to: destination,
-                                               serverSide: serverSide, progress: fileProgress) else { return }
-                copied = SMB2CopyDirectory.addBytes(copied, bytes)
             }
         }
     }
