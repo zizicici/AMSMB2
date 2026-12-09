@@ -53,6 +53,8 @@ A connection's timeout includes hostname resolution. The system resolver runs sy
 
 Async sequence uploads coalesce small elements into batches of up to one write chunk, capped at 4 MiB of unread ordinary data. A larger element is consumed in slices. The producer can hold one additional element while waiting for space. Downloads using `AsyncThrowingStream` read one chunk per pull.
 
+Directory copies read source files as they are reached and create each nonempty destination directory when entering it. A progress stop or error leaves the entries created up to that point.
+
 ## Existing manager clients
 
 `SMB2Manager.connectShare`, `disconnectShare`, the Objective-C completion handlers and the archive formats remain available. Manager operations capture the selected session at submission. Calling `disconnectShare` retires the manager's selected connections. Sessions returned by `openSession` have their own lifetime and close independently.
