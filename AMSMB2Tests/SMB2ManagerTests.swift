@@ -130,6 +130,27 @@ class SMB2ManagerTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(observed, data)
     }
 
+    func testRetainedRangeStreamsReleaseTheirSessionAfterTheLastByte() async throws {
+        let manager = try XCTUnwrap(SMB2Manager(url: server, credential: credential))
+        try await manager.connectShare(name: share, encrypted: encrypted)
+        let path = UUID().uuidString
+        try await manager.write(data: Data([0x51]), toPath: path, progress: nil)
+        addTeardownBlock { try? await manager.removeFile(atPath: path) }
+
+        var reader: SMBSession? = try await manager.openSession(name: share, encrypted: encrypted)
+        weak var owner = reader
+        let empty: AsyncThrowingStream<Data, any Error> = try XCTUnwrap(reader).contents(atPath: path, range: 0..<0)
+        let one: AsyncThrowingStream<Data, any Error> = try XCTUnwrap(reader).contents(atPath: path, range: 0..<1)
+        reader = nil
+        XCTAssertNotNil(owner)
+        var iterator = one.makeAsyncIterator()
+        let byte = try await iterator.next()
+        XCTAssertEqual(byte, Data([0x51]))
+        withExtendedLifetime((empty, one)) { XCTAssertNil(owner) }
+        let end = try await iterator.next()
+        XCTAssertNil(end)
+    }
+
     func testConnectUsingURLCredentials() async throws {
         guard let credential else { throw XCTSkip("Requires a configured server account") }
         var parts = try XCTUnwrap(URLComponents(url: server, resolvingAgainstBaseURL: false))

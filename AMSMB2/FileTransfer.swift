@@ -96,14 +96,14 @@ enum SMBFileTransfer {
 
 /// The stream's serial queue owns the file handle, offset and terminal state.
 final class SMB2StreamReadCursor: @unchecked Sendable {
-    private let session: SMBSession?
+    private var session: SMBSession?
     private let path: String
     private let reads = DispatchQueue(label: "AMSMB2.stream.read", target: .global())
     private var file: SMB2FileHandle?
     private var range: SMBTransferRange
 
     init(session: SMBSession?, path: String, range: Range<Int64>) {
-        self.session = session
+        self.session = range.isEmpty ? nil : session
         self.path = path
         self.range = SMBTransferRange(offset: range.lowerBound, end: range.upperBound)
     }
@@ -122,9 +122,8 @@ final class SMB2StreamReadCursor: @unchecked Sendable {
 
     private func finish() {
         range.offset = range.end
-        let open = file
-        file = nil
-        try? open?.close()
+        try? file.take()?.close()
+        session = nil
     }
 
     deinit {
