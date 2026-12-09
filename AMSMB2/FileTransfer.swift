@@ -120,10 +120,10 @@ final class SMB2StreamReadCursor: @unchecked Sendable {
         }
     }
 
-    private func finish() {
+    private func finish() -> SMB2FileHandle? {
         range.offset = range.end
-        try? file.take()?.close()
         session = nil
+        return file.take()
     }
 
     deinit {
@@ -138,10 +138,14 @@ final class SMB2StreamReadCursor: @unchecked Sendable {
 
     private func nextChunk() throws -> Data? {
         guard range.offset < range.end else { return nil }
+        guard let session, (try? session.begin()) != nil else {
+            // A closing session releases its remaining handles. A rejected pull
+            // must not queue CLOSE behind work that the session is draining.
+            _ = finish()
+            throw POSIXError(.ENOTCONN)
+        }
+        defer { session.operations.leave() }
         do {
-            guard let session else { throw POSIXError(.ENOTCONN) }
-            try session.begin()
-            defer { session.operations.leave() }
             let client = session.client
             let handle: SMB2FileHandle
             if let file {
@@ -153,10 +157,10 @@ final class SMB2StreamReadCursor: @unchecked Sendable {
             }
             let length = handle.streamReadSize(at: range.offset)
             let data = try range.read(upTo: length, using: handle.read(length:))?.data
-            if data == nil || range.offset == range.end { finish() }
+            if data == nil || range.offset == range.end { try? finish()?.close() }
             return data
         } catch {
-            finish()
+            try? finish()?.close()
             throw error
         }
     }

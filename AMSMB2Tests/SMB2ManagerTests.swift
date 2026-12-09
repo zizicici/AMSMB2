@@ -151,6 +151,40 @@ class SMB2ManagerTests: XCTestCase, @unchecked Sendable {
         XCTAssertNil(end)
     }
 
+    func testDrainingSessionRejectsStreamPullWhileNativeQueueIsBusy() async throws {
+        let manager = try XCTUnwrap(SMB2Manager(url: server, credential: credential))
+        try await manager.connectShare(name: share, encrypted: encrypted)
+        let path = UUID().uuidString
+        try await manager.write(data: Data([42]), toPath: path, progress: nil)
+        addTeardownBlock { try? await manager.removeFile(atPath: path) }
+        let session = try await manager.openSession(name: share, encrypted: encrypted)
+        let stream: AsyncThrowingStream<Data, any Error> = session.contents(atPath: path)
+        var first = stream.makeAsyncIterator()
+        let byte = try await first.next()
+        XCTAssertEqual(byte, Data([42]))
+
+        let gate = DispatchSemaphore(value: 0)
+        session.client.enqueueNative { _ = gate.wait(timeout: .now() + 15) }
+        defer { gate.signal() }
+        let closing = Task { try await session.close() }
+        let deadline = ProcessInfo.processInfo.systemUptime + 5
+        while (try? session.begin()) != nil {
+            session.operations.leave()
+            guard ProcessInfo.processInfo.systemUptime < deadline else { return XCTFail("Session did not start draining") }
+            try await Task.sleep(nanoseconds: 1_000_000)
+        }
+        let rejected = expectation(description: "Pull completes while the native queue is held")
+        Task {
+            var next = stream.makeAsyncIterator()
+            do { _ = try await next.next(); XCTFail("Draining session accepted a new pull") }
+            catch { XCTAssertEqual((error as? POSIXError)?.code, .ENOTCONN) }
+            rejected.fulfill()
+        }
+        await fulfillment(of: [rejected], timeout: 3)
+        gate.signal()
+        try await closing.value
+    }
+
     func testConnectUsingURLCredentials() async throws {
         guard let credential else { throw XCTSkip("Requires a configured server account") }
         var parts = try XCTUnwrap(URLComponents(url: server, resolvingAgainstBaseURL: false))
