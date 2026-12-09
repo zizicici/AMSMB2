@@ -65,6 +65,38 @@ class SMB2ManagerTests: XCTestCase, @unchecked Sendable {
 
     lazy var encrypted: Bool = ProcessInfo.processInfo.environment["SMB_ENCRYPTED"] == "1"
 
+    func testForcedDisconnectStopsIdleUploadBeforeManagerQueueResumes() async throws {
+        let manager = try XCTUnwrap(SMB2Manager(url: server, credential: credential))
+        try await manager.connectShare(name: share, encrypted: encrypted)
+        let started = expectation(description: "upload waiting for its producer")
+        let terminated = expectation(description: "producer cancelled independently of the manager queue")
+        let uploaded = expectation(description: "upload completed")
+        let disconnected = expectation(description: "disconnect completed")
+        let feed = AsyncStream<Data>.makeStream()
+        feed.continuation.onTermination = { _ in terminated.fulfill() }
+        defer { feed.continuation.finish() }
+        let source = AsyncStream<Data>(unfolding: {
+            var iterator = feed.stream.makeAsyncIterator()
+            started.fulfill()
+            return await iterator.next()
+        })
+        manager.write(stream: source, toPath: UUID().uuidString, progress: nil) { error in
+            XCTAssertTrue(error is CancellationError)
+            uploaded.fulfill()
+        }
+        await fulfillment(of: [started], timeout: 5)
+        do {
+            manager.q.suspend()
+            defer { manager.q.resume() }
+            manager.disconnectShare { error in
+                XCTAssertNil(error)
+                disconnected.fulfill()
+            }
+            await fulfillment(of: [terminated], timeout: 5)
+        }
+        await fulfillment(of: [uploaded, disconnected], timeout: 5)
+    }
+
     func testIndependentSessionsReleaseHandlesAndNeverFollowManagerShareSwitches() async throws {
         let manager = try XCTUnwrap(SMB2Manager(url: server, credential: credential))
         let writer = try await manager.openSession(name: share, encrypted: encrypted)

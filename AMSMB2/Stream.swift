@@ -105,22 +105,30 @@ final class SMBUploadSource<Seq>: @unchecked Sendable where Seq: AsyncSequence, 
         close(error: error)
     }
 
-    private func close(error: (any Error)?) {
+    func stopForTransport(_ error: any Error) {
+        close(error: error, deferCleanup: true)
+    }
+
+    private func close(error: (any Error)?, deferCleanup: Bool = false) {
         condition.lock()
+        let discarded = (buffer, makeIterator, theError)
         if let error { theError = error }
         status = .closed
-        let discarded = (buffer, makeIterator)
         buffer = SMB2UploadBuffer()
         let task = producer
         makeIterator = nil
         producer = nil
         condition.broadcast()
         condition.unlock()
-        // A borrowed element can have a producer-provided deallocator.
-        withExtendedLifetime(discarded) {}
-        // Cancellation can synchronously invoke an upstream termination handler.
-        spaceAvailable.continuation.finish()
-        task?.cancel()
+        let cleanup: @Sendable () -> Void = { [wake = spaceAvailable.continuation] in
+            // A borrowed element can have a producer-provided deallocator.
+            withExtendedLifetime(discarded) {}
+            // Cancellation can synchronously invoke an upstream termination handler.
+            wake.finish()
+            task?.cancel()
+        }
+        if deferCleanup { DispatchQueue.global().async(execute: cleanup) }
+        else { cleanup() }
     }
 
     func next(upTo limit: Int) throws -> Data {

@@ -62,13 +62,13 @@ final class SMB2Client: @unchecked Sendable {
         private let transportsClosed = DispatchGroup()
 
         @discardableResult
-        func cancel(on queue: DispatchQueue) -> DispatchGroup {
+        func cancel() -> DispatchGroup {
             let pending = lock.withLock { () -> [@Sendable () -> Void] in
                 guard !retired else { return [] }
                 retired = true
                 return transports.values.map(\.stop)
             }
-            for stop in pending { queue.async(execute: stop) }
+            for stop in pending { stop() }
             return transportsClosed
         }
 
@@ -81,7 +81,7 @@ final class SMB2Client: @unchecked Sendable {
                 guard !retired else { throw POSIXError(.ECANCELED) }
                 let id = ObjectIdentifier(client)
                 transportsClosed.enter()
-                transports[id] = Transport { [weak client] in client?.destroyContext() }
+                transports[id] = Transport { [weak client] in client?.scheduleDestruction() }
             }
         }
 
@@ -91,8 +91,9 @@ final class SMB2Client: @unchecked Sendable {
             }
             guard let uploads, !uploads.isEmpty else { return }
             let error: any Error = retired ? CancellationError() : POSIXError(.ENOTCONN)
-            // Cancelling a producer can synchronously run user code that reenters the connection.
-            for stop in uploads.values { DispatchQueue.global().async { stop(error) } }
+            // Wake the consumers even when they occupy the manager's worker queue.
+            // The handlers defer producer cancellation and user deallocation.
+            for stop in uploads.values { stop(error) }
         }
 
         func unregisterTransport(_ client: SMB2Client) {
@@ -141,15 +142,26 @@ final class SMB2Client: @unchecked Sendable {
     }
 
     func destroyContext() {
+        prepareDestruction()
+        onOwner { destroyOnOwner() }
+    }
+
+    private func scheduleDestruction() {
+        prepareDestruction()
+        enqueueNative { [self] in destroyOnOwner() }
+    }
+
+    private func prepareDestruction() {
         interrupt.signal()
         cancellation.stopUploads(on: self)
-        onOwner {
-            interrupt.finish()
-            guard let context else { return }
-            self.context = nil
-            smb2_destroy_context(context)
-            cancellation.unregisterTransport(self)
-        }
+    }
+
+    private func destroyOnOwner() {
+        interrupt.finish()
+        guard let context else { return }
+        self.context = nil
+        smb2_destroy_context(context)
+        cancellation.unregisterTransport(self)
     }
 
     /// Wake an exchange on a private client without waiting for its native owner.

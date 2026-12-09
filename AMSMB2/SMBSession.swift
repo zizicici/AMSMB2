@@ -72,7 +72,7 @@ public final class SMBSession: SMB2FileOperations, @unchecked Sendable {
         case (.open, false), (.draining, false):
             phase = .aborting
             lock.unlock()
-            client.cancellation.cancel(on: .global()).notify(queue: .global()) { [self] in
+            client.cancellation.cancel().notify(queue: .global()) { [self] in
                 finishForcedClose()
             }
         default:

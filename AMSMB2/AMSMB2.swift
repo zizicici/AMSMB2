@@ -325,7 +325,7 @@ public class SMB2Manager: SMB2FileOperations, NSSecureCoding, Codable, NSCopying
                     }
                 }
             } onCancel: {
-                cancellation.cancel(on: .global())
+                cancellation.cancel()
             }
         } catch {
             try Task.checkCancellation()
@@ -432,7 +432,7 @@ public class SMB2Manager: SMB2FileOperations, NSSecureCoding, Codable, NSCopying
                     catch { if failure == nil { failure = error } }
                 }
                 // A released stream or retired connect may still have native cleanup queued.
-                await wait(for: cancellation.cancel(on: q))
+                await wait(for: cancellation.cancel())
                 let pending = clientLock.withLock { draining.removeValue(forKey: ObjectIdentifier(cancellation)) }
                 pending?.finish(failure)
             }
@@ -440,7 +440,7 @@ public class SMB2Manager: SMB2FileOperations, NSSecureCoding, Codable, NSCopying
             let pending = Array(draining.values)
             draining.removeAll()
             clientLock.unlock()
-            let transportGroups = ([cancellation] + pending.map(\.cancellation)).map { $0.cancel(on: q) }
+            let transportGroups = ([cancellation] + pending.map(\.cancellation)).map { $0.cancel() }
             Task {
                 for group in transportGroups { await wait(for: group) }
                 for session in sessions { session.finishForcedClose() }

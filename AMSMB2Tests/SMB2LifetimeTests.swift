@@ -165,9 +165,7 @@ final class SMB2LifetimeTests: XCTestCase {
             resumeOwner.signal()
             return XCTFail("The client's last reference was not released")
         }
-        let queue = DispatchQueue(label: "test.retiredTransport")
-        let closed = cancellation.cancel(on: queue)
-        queue.sync {}
+        let closed = cancellation.cancel()
         XCTAssertEqual(closed.wait(timeout: .now()), .timedOut)
         resumeOwner.signal()
         XCTAssertEqual(closed.wait(timeout: .now() + 2), .success)
