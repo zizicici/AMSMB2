@@ -1066,15 +1066,19 @@ public class SMB2FileOperations: NSObject, @unchecked Sendable {
                     return info.st_mode & S_IFMT == S_IFREG ? UInt64(exactly: info.st_size) : nil
                 }
                 let initialSize = try regularFileSize()
-                var buffer = Data(count: SMBFileTransfer.uploadChunkSize(client: client))
+                let capacity = SMBFileTransfer.uploadChunkSize(client: client)
+                guard let bytes = malloc(capacity) else { throw POSIXError(.ENOMEM) }
+                defer { free(bytes) }
+                let buffer = UnsafeMutableRawBufferPointer(start: bytes, count: capacity)
                 func read(at offset: UInt64) throws -> Data {
-                    let count = try buffer.withUnsafeMutableBytes { try source.read(into: $0) }
+                    let count = try source.read(into: buffer)
                     // Some virtual files report a nominal size. Confirm a real shrink on the same descriptor.
                     if count == 0, let initialSize, offset < initialSize,
                        let currentSize = try regularFileSize(), currentSize < initialSize {
                         throw POSIXError(.ioError, description: "The local upload source was truncated during the transfer.")
                     }
-                    return buffer.prefix(count)
+                    // writeChunks waits for the WRITE reply before refilling this buffer.
+                    return Data(bytesNoCopy: bytes, count: count, deallocator: .none)
                 }
 
                 // Read before opening the destination so a source failure leaves it untouched.
