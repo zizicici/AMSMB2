@@ -721,23 +721,8 @@ public class SMB2FileOperations: NSObject, @unchecked Sendable {
         guard let range = bounds else {
             return AsyncThrowingStream { $0.finish(throwing: POSIXError(.EINVAL)) }
         }
-        let session = selectedSession()
-
-        let cursor = SMB2StreamReadCursor(session: session, path: path, offset: range.lowerBound, upperBound: range.upperBound)
-        let reads = DispatchQueue(label: "AMSMB2.stream.read", target: .global())
-        return AsyncThrowingStream(unfolding: { () async throws -> Data? in
-            // Separate iterators can pull the same stream. Keep the cursor on
-            // one serial queue and leave the caller's cooperative thread free.
-            try await SMBTaskOperation.run { (completion: @escaping @Sendable (Result<Data?, any Error>) -> Void) in
-                let task = SMBTaskOperation.caller
-                reads.async {
-                    completion(Result {
-                        try task?.check()
-                        return try SMBTaskOperation.$current.withValue(task) { try cursor.nextChunk() }
-                    })
-                }
-            }
-        })
+        let cursor = SMB2StreamReadCursor(session: selectedSession(), path: path, range: range)
+        return AsyncThrowingStream(unfolding: { try await cursor.next() })
     }
 
     /**

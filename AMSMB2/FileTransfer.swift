@@ -1,6 +1,6 @@
 import Foundation
 
-/// Tracks the byte range reported at OPEN across short reads and progress callbacks.
+/// Advances through short reads up to a requested bound or a known file size.
 struct SMBTransferRange {
     var offset: Int64 = 0
     let end: Int64
@@ -96,22 +96,32 @@ enum SMBFileTransfer {
 
 /// The stream's serial queue owns the file handle, offset and terminal state.
 final class SMB2StreamReadCursor: @unchecked Sendable {
-    let session: SMBSession?
-    let path: String
-    let upperBound: Int64
-    var file: SMB2FileHandle?
-    var offset: Int64
-    var finished = false
+    private let session: SMBSession?
+    private let path: String
+    private let reads = DispatchQueue(label: "AMSMB2.stream.read", target: .global())
+    private var file: SMB2FileHandle?
+    private var range: SMBTransferRange
 
-    init(session: SMBSession?, path: String, offset: Int64, upperBound: Int64) {
+    init(session: SMBSession?, path: String, range: Range<Int64>) {
         self.session = session
         self.path = path
-        self.offset = offset
-        self.upperBound = upperBound
+        self.range = SMBTransferRange(offset: range.lowerBound, end: range.upperBound)
     }
 
-    func finish() {
-        finished = true
+    func next() async throws -> Data? {
+        try await SMBTaskOperation.run { completion in
+            let task = SMBTaskOperation.caller
+            reads.async { [self] in
+                completion(Result {
+                    try task?.check()
+                    return try SMBTaskOperation.$current.withValue(task) { try nextChunk() }
+                })
+            }
+        }
+    }
+
+    private func finish() {
+        range.offset = range.end
         let open = file
         file = nil
         try? open?.close()
@@ -127,11 +137,8 @@ final class SMB2StreamReadCursor: @unchecked Sendable {
         }
     }
 
-    func nextChunk() throws -> Data? {
-        guard !finished, offset < upperBound else {
-            finish()
-            return nil
-        }
+    private func nextChunk() throws -> Data? {
+        guard range.offset < range.end else { return nil }
         do {
             guard let session else { throw POSIXError(.ENOTCONN) }
             try session.begin()
@@ -143,19 +150,10 @@ final class SMB2StreamReadCursor: @unchecked Sendable {
             } else {
                 handle = try SMB2FileHandle(forReadingAtPath: path, includingAttributes: false, on: client)
                 file = handle
-                try handle.seek(offset: offset, from: .start)
+                try handle.seek(offset: range.offset, from: .start)
             }
-            // Read optimal read size, or less if less is remaining.
-            let remainingLength = upperBound - offset
-            let optimizedReadSize = handle.optimizedReadSize
-            let length = remainingLength < optimizedReadSize ? Int(remainingLength) : optimizedReadSize
-            let data = try handle.read(length: length)
-            if data.isEmpty {
-                finish()
-                return nil
-            }
-            offset += Int64(data.count)
-            if offset >= upperBound { finish() }
+            let data = try range.read(upTo: handle.optimizedReadSize, using: handle.read(length:))?.data
+            if data == nil || range.offset == range.end { finish() }
             return data
         } catch {
             finish()
