@@ -518,7 +518,8 @@ final class SMB2FileHandle: @unchecked Sendable {
             while let entry = smb2_readdir(context, dir)?.pointee {
                 guard page.count < remaining else { throw POSIXError(.EFBIG) }
                 guard let name = String(validatingCString: try entry.name.unwrap()),
-                      !name.isEmpty, name.rangeOfCharacter(from: .pathSeparator) == nil else {
+                      !name.isEmpty,
+                      !name.utf8.contains(where: { $0 == UInt8(ascii: "/") || $0 == UInt8(ascii: "\\") }) else {
                     throw POSIXError(.EIO)
                 }
                 page.append(.init(name: name, st: entry.st))

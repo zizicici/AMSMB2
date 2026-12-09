@@ -107,8 +107,11 @@ public class SMB2FileOperations: NSObject, @unchecked Sendable {
         completionHandler: @Sendable @escaping (_ result: Result<[[URLResourceKey: any Sendable]], any Error>) -> Void
     ) {
         with(completionHandler: completionHandler) { client in
-            try SMB2Directory.map(client: client, path: path, recursive: recursive) { relativePath, entry in
-                entry.st.resourceValues(name: entry.name, path: path.appendingPath(relativePath, isDirectory: entry.st.isDirectory))
+            // The walker builds relative paths from validated entry names.
+            let prefix = path.appendingPath("")
+            return try SMB2Directory.map(client: client, path: path, recursive: recursive) { relativePath, entry in
+                let entryPath = prefix + relativePath
+                return entry.st.resourceValues(name: entry.name, path: entry.st.isDirectory ? entryPath + "/" : entryPath)
             }
         }
     }
