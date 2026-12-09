@@ -140,7 +140,7 @@ final class SMB2LifetimeTests: XCTestCase {
         }
         defer { client.destroyContext(); wait(for: [finished], timeout: 5) }
         let smb = try XCTUnwrap(SMB2Manager(url: URL(string: "smb://localhost")!, credential: nil))
-        try smb.write(client: client, from: InputStream(data: Data([7])), toPath: "existing", offset: 3, progress: nil)
+        try smb.write(client: client, data: Data([7]), toPath: "existing", offset: 3, progress: nil)
     }
 
     func testLostSessionCannotConfirmAFileClose() throws {

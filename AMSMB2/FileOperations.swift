@@ -762,7 +762,7 @@ public class SMB2FileOperations: NSObject, @unchecked Sendable {
         let data = (data as? Data) ?? Data(data)
         with(completionHandler: completionHandler) { client in
             try self.write(
-                client: client, from: InputStream(data: data), toPath: path,
+                client: client, data: data, toPath: path,
                 progress: progress
             )
         }
@@ -828,7 +828,7 @@ public class SMB2FileOperations: NSObject, @unchecked Sendable {
         let data = (data as? Data) ?? Data(data)
         with(completionHandler: completionHandler) { client in
             try self.write(
-                client: client, from: InputStream(data: data), toPath: path,
+                client: client, data: data, toPath: path,
                 offset: offset, progress: progress
             )
         }
@@ -868,11 +868,11 @@ public class SMB2FileOperations: NSObject, @unchecked Sendable {
 
      - Note: Data saved in server maybe truncated when completion handler returns error.
 
-     - Important: Stream will be closed eventually if is not already opened when passed.
+     - Important: The sequence is consumed once. An empty sequence creates an empty file.
 
-     - Note: The upload buffer uses a 4 MiB high-water mark for unread data. The uploader may also
+     - Note: The upload buffer coalesces small elements up to one write batch (at most 4 MiB). The uploader may also
          hold one element it has already pulled while waiting for room. An element larger
-         than 4 MiB enters the buffer only when it is empty. The uploader drains that
+         than the batch enters the buffer only when it is empty. The uploader drains that
          element completely before pulling another. An upstream `AsyncThrowingStream`
          with unbounded buffering can still accumulate data independently. Use
          `AsyncThrowingStream(unfolding:)` to produce each element on demand.
@@ -893,18 +893,22 @@ public class SMB2FileOperations: NSObject, @unchecked Sendable {
         chunkSize: Int = 0, progress: WriteProgressHandler,
         completionHandler: SimpleCompletionHandler
     ) where S: AsyncSequence & Sendable, S.Element: DataProtocol, S: SendableMetatype, S.Element: SendableMetatype, S.AsyncIterator: SendableMetatype {
-        upload(AsyncInputStream(stream: stream), toPath: path, chunkSize: chunkSize,
+        upload(SMBUploadSource(stream: stream), toPath: path, chunkSize: chunkSize,
                progress: progress, completionHandler: completionHandler)
     }
 
     private func upload<S>(
-        _ input: AsyncInputStream<S>, toPath path: String, chunkSize: Int,
+        _ input: SMBUploadSource<S>, toPath path: String, chunkSize: Int,
         progress: WriteProgressHandler, completionHandler: SimpleCompletionHandler
     ) {
         with(completionHandler: completionHandler) { client in
             try client.cancellation.withHandler(for: ObjectIdentifier(input), onCancel: { input.cancel() }) {
-                if let error = input.streamError { throw error }
-                try self.write(client: client, from: input, toPath: path, chunkSize: chunkSize, progress: progress)
+                let length = Self.uploadChunkSize(chunkSize, client: client)
+                input.open(batchSize: length)
+                defer { input.close() }
+                try self.write(client: client, toPath: path, progress: progress) { _ in
+                    try input.next(upTo: length)
+                }
             }
         }
     }
@@ -916,11 +920,11 @@ public class SMB2FileOperations: NSObject, @unchecked Sendable {
      - Note: Cancelling the task interrupts a wait for input and requests cancellation
        of its producer. An in-flight SMB operation can take until its network timeout.
 
-     - Important: Stream will be closed eventually if is not already opened when passed.
+     - Important: The sequence is consumed once. An empty sequence creates an empty file.
 
-     - Note: The upload buffer uses a 4 MiB high-water mark for unread data. The uploader may also
+     - Note: The upload buffer coalesces small elements up to one write batch (at most 4 MiB). The uploader may also
          hold one element it has already pulled while waiting for room. An element larger
-         than 4 MiB enters the buffer only when it is empty. The uploader drains that
+         than the batch enters the buffer only when it is empty. The uploader drains that
          element completely before pulling another. An upstream `AsyncThrowingStream`
          with unbounded buffering can still accumulate data independently. Use
          `AsyncThrowingStream(unfolding:)` to produce each element on demand.
@@ -938,7 +942,7 @@ public class SMB2FileOperations: NSObject, @unchecked Sendable {
         stream: S, toPath path: String, progress: WriteProgressHandler
     ) async throws where S: AsyncSequence & Sendable, S.Element: DataProtocol, S: SendableMetatype, S.Element: SendableMetatype, S.AsyncIterator: SendableMetatype {
         try Task.checkCancellation()
-        let input = AsyncInputStream(stream: stream)
+        let input = SMBUploadSource(stream: stream)
         try await withTaskCancellationHandler { @Sendable [self] in
             try await withCheckedThrowingContinuation { continuation in
                 upload(input, toPath: path, chunkSize: 0, progress: progress,
@@ -1098,14 +1102,15 @@ public class SMB2FileOperations: NSObject, @unchecked Sendable {
                     return info.st_mode & S_IFMT == S_IFREG ? UInt64(exactly: info.st_size) : nil
                 }
                 let initialSize = try regularFileSize()
-                try self.write(client: client, toPath: toPath, overwrite: overwrite, progress: progress, read: { buffer, offset in
+                var buffer = Data(count: Self.uploadChunkSize(client: client))
+                try self.write(client: client, toPath: toPath, overwrite: overwrite, progress: progress, next: { offset in
                     let count = try buffer.withUnsafeMutableBytes { try source.read(into: $0) }
                     // Some virtual files report a nominal size. Confirm a real shrink on the same descriptor.
                     if count == 0, let initialSize, offset < initialSize,
                        let currentSize = try regularFileSize(), currentSize < initialSize {
                         throw POSIXError(.ioError, description: "The local upload source was truncated during the transfer.")
                     }
-                    return count
+                    return buffer.prefix(count)
                 }, atEnd: { written in
                     guard let initialSize, written > 0, written >= initialSize else { return false }
                     return (try? regularFileSize()) == written
@@ -1435,25 +1440,24 @@ extension SMB2FileOperations {
                                      read: file.read(length:), progress: progress)
     }
 
-    func write(
-        client: SMB2Client, from stream: InputStream, toPath: String,
-        offset: Int64? = nil, chunkSize: Int = 0, progress: WriteProgressHandler
-    ) throws {
-        try stream.withOpenStream {
-            try write(client: client, toPath: toPath, offset: offset, chunkSize: chunkSize,
-                      progress: progress, read: { buffer, _ in try stream.read(into: &buffer) })
+    private static func uploadChunkSize(_ requested: Int = 0, client: SMB2Client) -> Int {
+        min(requested > 0 ? requested : SMB2FileHandle.optimizedWriteSize(on: client), 16 << 20)
+    }
+
+    func write(client: SMB2Client, data: Data, toPath: String, offset: Int64? = nil, progress: WriteProgressHandler) throws {
+        let length = Self.uploadChunkSize(client: client)
+        try write(client: client, toPath: toPath, offset: offset, progress: progress) { position in
+            data.dropFirst(Int(position)).prefix(length)
         }
     }
 
     private func write(
         client: SMB2Client, toPath: String, offset: Int64? = nil, overwrite: Bool = false,
-        chunkSize: Int = 0, progress: WriteProgressHandler, read: (inout Data, UInt64) throws -> Int,
+        progress: WriteProgressHandler, next: (UInt64) throws -> Data,
         atEnd: (UInt64) -> Bool = { _ in false }
     ) throws {
-        let chunkSize = min(chunkSize > 0 ? chunkSize : SMB2FileHandle.optimizedWriteSize(on: client), 16 << 20)
-        // The first read can still fail after opening the source.
-        var buffer = Data(count: chunkSize)
-        var count = try read(&buffer, 0)
+        // A first source error must leave an existing destination untouched.
+        var chunk = try next(0)
         let file: SMB2FileHandle
         if offset != nil {
             file = try SMB2FileHandle(forWritingAtPath: toPath, on: client)
@@ -1467,14 +1471,15 @@ extension SMB2FileOperations {
 
         var totalWritten: UInt64 = 0
         var complete = true
-        while count > 0 {
-            let written = try file.write(toAbsoluteOffset: UInt64(offset ?? 0) + totalWritten, data: buffer.prefix(count))
+        while !chunk.isEmpty {
+            let written = try file.write(toAbsoluteOffset: UInt64(offset ?? 0) + totalWritten, data: chunk)
             totalWritten += UInt64(written)
             if progress?(Int64(totalWritten)) == false {
                 complete = atEnd(totalWritten)
                 break
             }
-            count = try read(&buffer, totalWritten)
+            chunk = Data()
+            chunk = try next(totalWritten)
         }
         // An unwritten tail can also belong to the source through another name.
         if overwrite, complete {

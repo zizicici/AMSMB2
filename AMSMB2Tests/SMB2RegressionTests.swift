@@ -143,25 +143,33 @@ final class SMB2RegressionTests: XCTestCase {
         XCTAssertEqual(received[(2 << 20) - 1], 43)
     }
 
-    func testUploadBufferRemainsBoundedAndPreservesBytesWhenWrapped() {
-        let mark = 64 * 1024
-        var buffer = SMB2UploadBuffer(highWaterMark: mark)
-        var expected = (0..<(mark / 2)).map(UInt8.init(truncatingIfNeeded:))
-        buffer.append(Data(expected))
-        var received = [UInt8](repeating: 0, count: 4093)
-        // A chunk size that does not divide the capacity repeatedly straddles its end.
-        for index in 0..<128 {
-            XCTAssertEqual(buffer.read(into: &received, maxLength: received.count).count, received.count)
-            XCTAssertTrue(expected.prefix(received.count).elementsEqual(received))
-            expected.removeFirst(received.count)
-            // Grow once while unread data spans both ends of the original storage.
-            let chunkSize = received.count + (index == 13 ? mark / 2 : 0)
-            let chunk = Data(repeating: UInt8(index), count: chunkSize)
-            buffer.append(chunk)
-            expected.append(contentsOf: chunk)
-            XCTAssertEqual(buffer.count, expected.count)
-            XCTAssertLessThanOrEqual(buffer.capacity, mark)
+    func testLargeNonDataElementIsMaterializedInBoundedBatches() throws {
+        let bytes = (0..<262_144).map(UInt8.init(truncatingIfNeeded:))
+        let sequence = AsyncStream<[UInt8]> { $0.yield(bytes); $0.finish() }
+        let source = SMBUploadSource(stream: sequence)
+        source.open(batchSize: 4096)
+        defer { source.close() }
+        var received = Data()
+        while true {
+            let batch = try source.next(upTo: .max)
+            if batch.isEmpty { break }
+            XCTAssertLessThanOrEqual(batch.count, 4096)
+            received.append(batch)
         }
+        XCTAssertTrue(received.elementsEqual(bytes))
+    }
+
+    func testUploadBatchesTinyElementsWithoutChangingTheirBytes() {
+        var batches = SMB2UploadBuffer(highWaterMark: 4096)
+        let expected = Data((0..<8192).map(UInt8.init(truncatingIfNeeded:)))
+        var received = Data()
+        for byte in expected {
+            if !batches.hasSpace(for: 1) { received.append(batches.take(upTo: 701)) }
+            batches.append(Data([byte]))
+            XCTAssertLessThanOrEqual(batches.count, 4096)
+        }
+        while batches.count > 0 { received.append(batches.take(upTo: 701)) }
+        XCTAssertEqual(received, expected)
     }
 
     func test_AsyncInputStreamReadWaitsForFirstChunk() {
