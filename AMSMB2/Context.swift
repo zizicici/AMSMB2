@@ -239,14 +239,17 @@ extension SMB2Client {
 
 extension SMB2Client {
     private final class Reply {
-        var status: Int32?
+        var status: (code: Int32, description: String?)?
         var dataHandler: ((UnsafeMutablePointer<smb2_context>, UnsafeMutableRawPointer?) -> Void)?
 
         func finish(context: UnsafeMutablePointer<smb2_context>?, status: Int32, commandData: UnsafeMutableRawPointer?) {
-            defer {
-                dataHandler = nil
-                self.status = status
-            }
+            // The same service call can deliver a reply, then replace the
+            // context's diagnostic while handling a socket hangup.
+            let description: String? = if status < 0, let context {
+                smb2_get_error(context).map(String.init(cString:))
+            } else { nil }
+            self.status = (status, description)
+            defer { dataHandler = nil }
             guard !NTStatus(rawValue: status).deliversErrorReply else {
                 // Failed commands deliver a small smb2_error_reply where the caller expects
                 // its own reply struct; decoding it would read out of bounds. The payload
@@ -411,7 +414,7 @@ extension SMB2Client {
     private func exchange<Value>(
         since start: TimeInterval?, checkBeforeSubmit: Bool,
         decode: @escaping UnsafeContextHandler<Value>,
-        validate: (Int32) throws -> Void,
+        validate: (Int32, String?) throws -> Void,
         submit: UnsafeContextHandler<Int32>
     ) throws -> (Int32, Value) {
         try withThreadSafeContext { context in
@@ -434,8 +437,8 @@ extension SMB2Client {
                 throw error
             }
             let status = try reply.status.unwrap()
-            try validate(status)
-            return try (status, decoded.unwrap().get())
+            try validate(status.code, status.description)
+            return try (status.code, decoded.unwrap().get())
         }
     }
 
@@ -452,7 +455,7 @@ extension SMB2Client {
     )
         throws -> (result: Int32, data: DataType)
     {
-        try exchange(since: start, checkBeforeSubmit: false, decode: dataHandler, validate: { result in
+        try exchange(since: start, checkBeforeSubmit: false, decode: dataHandler, validate: { result, description in
             // High-level callbacks return byte counts or -errno. Native teardown
             // and PDU timeouts can pass through an untranslated NT status.
             if result < 0, UInt32(bitPattern: result) < 0xFFFF_0000 {
@@ -461,7 +464,7 @@ extension SMB2Client {
                     throw POSIXError(status.errno, description: status.description)
                 }
             }
-            try POSIXError.throwIfError(result, description: errorString)
+            try POSIXError.throwIfError(result, description: description)
         }, submit: handler)
     }
 
@@ -481,7 +484,7 @@ extension SMB2Client {
         throws -> (status: UInt32, data: DataType)
     {
         let (status, data) = try exchange(since: start, checkBeforeSubmit: true, decode: dataHandler,
-                                          validate: { try NTStatus(rawValue: $0).throwIfError() }) { context, pointer in
+                                          validate: { status, _ in try NTStatus(rawValue: status).throwIfError() }) { context, pointer in
             let pdu = try handler(context, pointer).unwrap()
             return smb2_queue_pdu_checked(context, pdu)
         }

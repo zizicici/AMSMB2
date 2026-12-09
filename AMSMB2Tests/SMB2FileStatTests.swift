@@ -188,6 +188,31 @@ final class SMB2FileStatTests: XCTestCase {
         }
     }
 
+    func testStatPreservesShareErrorWhenPeerClosesAfterReply() throws {
+        try withPeer(serve: { fd in
+            var request = try receivePacket(fd)
+            var response = Data()
+            while true {
+                let next = Int(request.integer(at: 20, as: UInt32.self))
+                var failure = queryResponse(for: request, status: UInt32(SMB2_STATUS_BAD_NETWORK_NAME), output: Data())
+                if next != 0 { failure.put(UInt32(failure.count), at: 20) }
+                response.append(failure)
+                guard next != 0 else { break }
+                request = Data(request.dropFirst(next))
+            }
+            try sendPacket(fd, response)
+            // Returning closes the socket immediately after the compound reply.
+        }) { client in
+            XCTAssertThrowsError(try client.stat("photo.jpg")) { error in
+                XCTAssertEqual((error as? POSIXError)?.code, .ENOENT)
+                // Darwin preserves POSIXError's userInfo. Corelibs Foundation exposes only the errno.
+                #if canImport(Darwin)
+                XCTAssertTrue(error.localizedDescription.contains("STATUS_BAD_NETWORK_NAME"), error.localizedDescription)
+                #endif
+            }
+        }
+    }
+
     func testFstatRejectsEmptyFileInfoReply() throws {
         try withStatPeer(replies: [
             tagReply(),
