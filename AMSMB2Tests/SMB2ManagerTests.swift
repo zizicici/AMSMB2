@@ -1055,6 +1055,38 @@ class SMB2ManagerTests: XCTestCase, @unchecked Sendable {
         await fulfillment(of: [upload], timeout: 5)
     }
 
+    func testCallbackRequestStartedFromCancelledUploadProgressRunsIndependently() async throws {
+        let manager = try XCTUnwrap(SMB2Manager(url: server, credential: credential))
+        let session = try await manager.openSession(name: share, encrypted: encrypted)
+        let path = fileName()
+        addTeardownBlock {
+            try? await session.removeFile(atPath: path)
+            try? await session.close()
+        }
+        let wrote = expectation(description: "upload entered its progress handler")
+        let echoed = expectation(description: "callback request completed")
+        let resume = DispatchSemaphore(value: 0)
+        let upload = Task {
+            try await session.write(data: Data([1]), toPath: path) { _ in
+                wrote.fulfill()
+                guard resume.wait(timeout: .now() + 10) == .success else { return false }
+                session.echo { error in
+                    XCTAssertNil(error)
+                    echoed.fulfill()
+                }
+                return true
+            }
+        }
+        await fulfillment(of: [wrote], timeout: 5)
+        upload.cancel()
+        resume.signal()
+        do {
+            try await upload.value
+            XCTFail("The cancelled upload reached its final flush")
+        } catch { XCTAssertTrue(error is CancellationError) }
+        await fulfillment(of: [echoed], timeout: 5)
+    }
+
     func testCancelledUploadWakesReaderAndAllowsGracefulDisconnect() async throws {
         let smb = SMB2Manager(url: server, credential: credential)!
         let path = fileName()

@@ -541,7 +541,7 @@ extension SMB2Manager {
         let submitted = requests
         submitted.operations.enter()
         clientLock.unlock()
-        let task = SMBTaskOperation.current
+        let task = SMBTaskOperation.caller
         q.async {
             let result = Result {
                 try task?.check()

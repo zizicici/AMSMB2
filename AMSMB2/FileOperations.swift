@@ -52,7 +52,7 @@ public class SMB2FileOperations: NSObject, @unchecked Sendable {
         onNativeOwner: Bool = false, completionHandler: @Sendable @escaping (Result<T, any Error>) -> Void,
         handler: @Sendable @escaping (_ client: SMB2Client) throws -> T
     ) {
-        let task = SMBTaskOperation.current
+        let task = SMBTaskOperation.caller
         let session: SMBSessionLifetime
         do {
             try task?.check()
@@ -736,7 +736,7 @@ public class SMB2FileOperations: NSObject, @unchecked Sendable {
             // Separate iterators can pull the same stream. Keep the cursor on
             // one serial queue and leave the caller's cooperative thread free.
             try await SMBTaskOperation.run { (completion: @escaping @Sendable (Result<Data?, any Error>) -> Void) in
-                let task = SMBTaskOperation.current
+                let task = SMBTaskOperation.caller
                 reads.async {
                     completion(Result {
                         try task?.check()

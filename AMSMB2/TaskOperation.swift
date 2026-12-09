@@ -4,6 +4,9 @@ import Foundation
 /// Only the caller waiting for its first submission can be released early.
 /// Once submitted, the native owner delivers the result and retains all buffers.
 final class SMBTaskOperation: @unchecked Sendable {
+    // Only the synchronous handoff from an async overload to its callback API
+    // supplies a caller. A request started by user progress gets its own lifetime.
+    @TaskLocal static var caller: SMBTaskOperation?
     @TaskLocal static var current: SMBTaskOperation?
     private let lock = NSLock()
     private var cancelled = false
@@ -59,7 +62,7 @@ final class SMBTaskOperation: @unchecked Sendable {
                     continuation.resume(throwing: CancellationError())
                     return
                 }
-                $current.withValue(operation) {
+                $caller.withValue(operation) {
                     submit { result in
                         if operation.finish() { continuation.resume(with: result) }
                     }
