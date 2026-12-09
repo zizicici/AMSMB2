@@ -544,12 +544,14 @@ final class SMB2LifetimeTests: XCTestCase {
         }
     }
 
-    func testRenameCompoundPartialReplyTimeoutAbortsAllMembersCleanly() throws {
+    func testNativeRenameCompoundPartialReplyTimeoutAbortsAllMembersCleanly() throws {
         try checkCompoundPartialReplyTimeout(
             description: "Partial rename peer finished",
             command: SMB2_CREATE
         ) { client in
-            try client.rename("old", to: "new")
+            try client.async_await { context, callback in
+                smb2_rename_async(context, "old", "new", SMB2Client.generic_handler, callback)
+            }
         }
     }
 

@@ -128,14 +128,11 @@ read stream).
   [SMB2 file queries](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-smb2/d64e0451-64a2-425a-848e-52a7dddab7b9)
   and [filesystem queries](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-smb2/8608a6b8-1e4d-4b25-84e7-003d9faadc49).
 
-- `moveItem` delegates the CREATE, FileRenameInformation and CLOSE
-  compound to `smb2_rename_async` in `lib/libsmb2.c`. Its source CREATE
-  requests GENERIC_READ and FILE_READ_ATTRIBUTES along with DELETE.
-  The compound reports one status to Swift, so retrying an EACCES there
-  can repeat a rename that succeeded before CLOSE failed.
-  The same helper opens the final source component without
-  FILE_OPEN_REPARSE_POINT. Moving a symlink therefore depends on the
-  server's handling of the source CREATE.
+- `moveItem` opens the source with DELETE and FILE_OPEN_REPARSE_POINT,
+  sends FileRenameInformation on that handle with replacement disabled,
+  and waits for CLOSE. This preserves the target of a symbolic link
+  and allows a source ACL to grant rename access independently of data reads.
+  A CLOSE failure is reported to the caller after the single rename attempt.
 - Share enumeration opens the `srvsvc` pipe in `lib/smb2-share-enum.c`
   with APPEND_DATA, EA, attribute and security rights in addition to
   READ_DATA and WRITE_DATA. APPEND_DATA is also CREATE_PIPE_INSTANCE on a

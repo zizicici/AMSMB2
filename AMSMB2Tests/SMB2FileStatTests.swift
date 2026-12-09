@@ -15,6 +15,31 @@ import Glibc
 @testable import AMSMB2
 
 final class SMB2FileStatTests: XCTestCase {
+    func testRenameOpensTheLinkItselfAndReportsAnUnconfirmedClose() throws {
+        try withPeer(serve: { fd in
+            try RemovalPeer(fd: fd).open("source/link", handle: 1, access: .delete, share: [.read, .write, .delete])
+            let set = try receivePacket(fd)
+            XCTAssertEqual(set.integer(at: 12, as: UInt16.self), UInt16(SMB2_SET_INFO.rawValue))
+            XCTAssertEqual(set[67], UInt8(SMB2_FILE_RENAME_INFORMATION))
+            XCTAssertEqual(set[80..<96], Data(repeating: 1, count: 16))
+            let start = Int(set.integer(at: 72, as: UInt16.self))
+            XCTAssertEqual(set[start], 0) // Existing destination names must be preserved.
+            XCTAssertEqual(set.integer(at: start + 8, as: UInt64.self), 0)
+            let length = Int(set.integer(at: start + 16, as: UInt32.self))
+            let name = try XCTUnwrap("moved\\link-🍉".data(using: .utf16LittleEndian))
+            XCTAssertEqual(set.subdata(in: (start + 20)..<(start + 20 + length)), name)
+            try sendPacket(fd, responseHeader(for: set) + Data([2, 0]))
+            let close = try receivePacket(fd)
+            XCTAssertEqual(close.integer(at: 12, as: UInt16.self), UInt16(SMB2_CLOSE.rawValue))
+            XCTAssertEqual(close[72..<88], Data(repeating: 1, count: 16))
+            try sendPacket(fd, queryResponse(for: close, status: UInt32(SMB2_STATUS_ACCESS_DENIED), output: Data()))
+        }) { client in
+            XCTAssertThrowsError(try client.rename("/source/link", to: "/moved/link-🍉")) {
+                XCTAssertEqual(($0 as? POSIXError)?.code, .EACCES)
+            }
+        }
+    }
+
     func testOnlyAnInitialDirectoryQueryTreatsNoSuchFileAsEmpty() throws {
         for sendEntry in [false, true] {
             try withPeer(serve: { fd in

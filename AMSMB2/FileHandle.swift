@@ -240,6 +240,23 @@ final class SMB2FileHandle: @unchecked Sendable {
         }
     }
 
+    func rename(to destination: String) throws {
+        try client.async_await_pdu { context, callback in
+            var request = smb2_set_info_request()
+            request.file_id = smb2_get_file_id(try self.handle.unwrap()).pointee
+            request.info_type = UInt8(SMB2_0_INFO_FILE)
+            request.file_info_class = UInt8(SMB2_FILE_RENAME_INFORMATION)
+            return destination.withCString { name in
+                var rename = smb2_file_rename_info(replace_if_exist: 0,
+                                                  file_name: UnsafeRawPointer(name).assumingMemoryBound(to: UInt8.self))
+                return withUnsafeMutablePointer(to: &rename) { pointer in
+                    request.input_data = UnsafeMutableRawPointer(pointer)
+                    return smb2_cmd_set_info_async(context, &request, SMB2Client.generic_handler, callback)
+                }
+            }
+        }
+    }
+
     func fstat() throws -> smb2_stat_64 {
         // The C compound is safe since the fork's pending-refcount fix: any
         // reply order completes exactly once, and a late attribute-tag reply

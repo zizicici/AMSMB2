@@ -188,13 +188,15 @@ extension SMB2Client {
     }
 
     func rename(_ path: String, to newPath: String) throws {
-        try path.validateCString()
         try newPath.validateCString()
-        try async_await { context, cbPtr -> Int32 in
-            smb2_rename_async(
-                context, path.trimmedPath, newPath.trimmedPath, SMB2Client.generic_handler, cbPtr
-            )
+        let destination = newPath.trimmedPath
+        // The native encoder allocates 28 bytes plus the UTF-16 name using a C int.
+        guard destination.utf16.count <= (Int(CInt.max) - 28) / 2 else {
+            throw POSIXError(.ENAMETOOLONG)
         }
+        let source = try SMB2FileHandle(path: path, desiredAccess: .delete, shareAccess: [.read, .write, .delete],
+                                        createDisposition: .open, createOptions: .openReparsePoint, on: self)
+        try source.withAcknowledgedClose { try source.rename(to: destination) }
     }
 
     func resize(_ path: String, to newSize: UInt64) throws {
