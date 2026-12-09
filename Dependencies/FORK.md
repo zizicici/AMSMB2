@@ -118,53 +118,33 @@ read stream).
   adding `FILE_READ_ATTRIBUTES` when it queries file metadata. When a
   server returns `STATUS_STOPPED_ON_SYMLINK`, the Swift file handle uses
   `smb2_open_async` to resolve relative links. That
-  retry can fail if the target ACL denies the extra rights. Extend the
-  existing native link-following open to accept an explicit desired-access
-  mask and preserve it across each redirected CREATE. Verify that a
-  direct path and an equivalent relative link both allow a data-only read
-  or write under an ACL that denies EA access.
+  retry can fail if the target ACL denies the extra rights.
 - At the same pin, `smb2_getinfo_async` requests `FILE_READ_EA` for
   both `smb2_stat_async` and `smb2_statvfs_async`. For item attributes
   and the initial copy lookup, Swift retries an access denial with a
   `FILE_READ_ATTRIBUTES` handle and the native `smb2_fstat_async`
   decoder. `attributesOfFileSystem(forPath:)` still relies on the
   native path compound and can fail when the ACL denies EA access.
-  Choose the CREATE access mask by information class in the existing
-  compound. Verify item attributes and filesystem capacity with
-  `FILE_READ_ATTRIBUTES` granted and `FILE_READ_EA` denied, then remove
-  the Swift stat retry after updating the pin. [SMB2 file queries](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-smb2/d64e0451-64a2-425a-848e-52a7dddab7b9)
+  [SMB2 file queries](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-smb2/d64e0451-64a2-425a-848e-52a7dddab7b9)
   and [filesystem queries](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-smb2/8608a6b8-1e4d-4b25-84e7-003d9faadc49).
 
 - `moveItem` delegates the CREATE, FileRenameInformation and CLOSE
   compound to `smb2_rename_async` in `lib/libsmb2.c`. Its source CREATE
   requests GENERIC_READ and FILE_READ_ATTRIBUTES along with DELETE.
-  Pass SMB2_DELETE as the source access mask to `smb2_new_name_async`.
-  Verify a rename when the caller has delete access on the source and
-  can add the name in the destination directory, but cannot read source
-  data. Retain the existing non-replacement and close-error behavior.
   The compound reports one status to Swift, so retrying an EACCES there
   can repeat a rename that succeeded before CLOSE failed.
   The same helper opens the final source component without
-  FILE_OPEN_REPARSE_POINT. Select this option for renames so a server can
-  rename a link itself, including a dangling link. Verify that moving a
-  link leaves its target in place and retain the hard-link operation's
-  existing CREATE options.
+  FILE_OPEN_REPARSE_POINT. Moving a symlink therefore depends on the
+  server's handling of the source CREATE.
 - Share enumeration opens the `srvsvc` pipe in `lib/smb2-share-enum.c`
   with APPEND_DATA, EA, attribute and security rights in addition to
   READ_DATA and WRITE_DATA. APPEND_DATA is also CREATE_PIPE_INSTANCE on a
   named pipe. A caller allowed to issue RPC calls can be denied this open.
-  Narrow the native CREATE to the data rights needed for PIPE_TRANSCEIVE
-  and continuation READs. Verify enumeration and fragmented RPC replies
-  with an ACL that denies instance creation.
   [Named pipe access rights](https://learn.microsoft.com/en-us/windows/win32/ipc/named-pipe-security-and-access-rights).
 - When `time_t` is 32 bits (including arm64_32 watchOS), remote dates
   after January 2038 can arrive in Swift with the wrong year. In
   `lib/libsmb2.c`, `fstat_cb_1`, `getinfo_cb_2` and `decode_dirents`
-  populate `smb2_stat_64` from narrow timevals. Decode seconds and
-  nanoseconds directly from the four raw FILETIME fields in each path.
-  The existing stat ABI can carry the result. Verify a 2040 timestamp,
-  including its fraction, through stat, fstat and directory enumeration
-  on a 32-bit-time_t target; also retain pre-1970 read support.
+  populate `smb2_stat_64` from narrow timevals.
 - The READ reply's DataOffset is read as 8 bits; a forged high byte is
   ignored (data is still bounded).
 - A raw-API READ with length 0 skips the `data_length <= asked` check;
@@ -175,9 +155,7 @@ read stream).
 - Directory enumeration exposes each decoded name as a NUL-terminated
   UTF-8 string without a length. Swift rejects empty names and path
   separators before joining components. A U+0000 in the original UTF-16
-  name can still hide a suffix from Swift. In the C directory decoder,
-  reject embedded U+0000 in the length-delimited name before conversion
-  so enumeration fails before callers use an ambiguous entry.
+  name can still hide a suffix from Swift.
 - `nterror_to_errno()`: `STATUS_OBJECT_NAME_INVALID` → EIO and
   `STATUS_LOGON_FAILURE` → ECONNREFUSED (both mislead; upstream
   mappings).
