@@ -236,19 +236,9 @@ struct SMB2Timestamp: Equatable, Sendable {
 }
 
 extension Data {
-    init<T: FixedWidthInteger>(value: T) {
-        var value = value.littleEndian
-        let bytes = Swift.withUnsafeBytes(of: &value) { Array($0) }
-        self.init(bytes)
-    }
-
     mutating func append<T: FixedWidthInteger>(value: T) {
-        append(Data(value: value))
-    }
-
-    func scanValue<T: FixedWidthInteger>(offset: Int, as _: T.Type) -> T? {
-        guard count >= offset + MemoryLayout<T>.size else { return nil }
-        return T(littleEndian: withUnsafeBytes { $0.loadUnaligned(fromByteOffset: offset, as: T.self) })
+        var littleEndian = value.littleEndian
+        Swift.withUnsafeBytes(of: &littleEndian) { append(contentsOf: $0) }
     }
 }
 

@@ -500,8 +500,7 @@ final class SMB2FileHandle: @unchecked Sendable {
         return result
     }
 
-    func setReparsePoint(_ reparse: IOCtl.SymbolicLinkReparse) throws {
-        var input = Data(reparse.regions.joined())
+    func setReparsePoint(_ input: inout Data) throws {
         // The IOCTL PDU borrows its input until the exchange completes.
         _ = try input.withUnsafeMutableBytes { buffer in
             try client.async_await_pdu(dataHandler: { context, replyPointer in

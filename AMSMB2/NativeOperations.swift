@@ -136,29 +136,14 @@ extension SMB2Client {
     }
 
     func symlink(_ path: String, to destination: String) throws {
-        try destination.validateCString()
-        // Mirrors libsmb2: an absolute target gets the NT object-manager
-        // prefix and must not carry SMB2_SYMLINK_FLAG_RELATIVE, or the
-        // server resolves it against the link's own directory
-        // ([MS-FSCC] 2.1.2.4).
-        let target = destination.replacingOccurrences(of: "/", with: "\\")
-        let isAbsolute = target.hasPrefix("\\")
-            || (target.count >= 2 && target.first?.isLetter == true && target.dropFirst().first == ":")
-        let wireTarget = isAbsolute ? "\\??\\" + target : target
-        // The reparse buffer carries the target twice (substitute and print
-        // names) and ReparseDataLength must cover both plus 12 bytes of
-        // field offsets; everything has to fit a UInt16.
-        let nameBytes = wireTarget.utf16.count * 2
-        guard 2 * nameBytes + 12 <= Int(UInt16.max) else {
-            throw POSIXError(.invalidArgument, description: "Symbolic link target is too long.")
-        }
+        var input = try Data(symbolicLinkReparseTarget: destination)
         let file = try SMB2FileHandle(
             path: path, desiredAccess: [.read, .write, .delete, .synchronize], shareAccess: [.read, .write],
             createDisposition: .create, createOptions: [.noIntermediateBuffering, .openReparsePoint], on: self
         )
         try file.withAcknowledgedClose {
             do {
-                try file.setReparsePoint(IOCtl.SymbolicLinkReparse(path: wireTarget, isRelative: !isAbsolute))
+                try file.setReparsePoint(&input)
             } catch {
                 // Roll back the new file through its original handle, even after task cancellation.
                 try? SMBTaskOperation.$current.withValue(nil) { try file.markForDeletion() }

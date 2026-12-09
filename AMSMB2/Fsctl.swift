@@ -10,40 +10,29 @@
 import Foundation
 import SMB2
 
-enum IOCtl {
-    struct SymbolicLinkReparse {
-        private let reparseTag: UInt32 = SMB2_REPARSE_TAG_SYMLINK
-        let substituteName: String
-        let printName: String
-        let isRelative: Bool
-        
-        init(path: String, printName: String? = nil, isRelative: Bool = false) {
-            let path = path.replacingOccurrences(of: "/", with: "\\")
-            self.substituteName = path
-            self.printName = printName ?? path
-            self.isRelative = isRelative
+extension Data {
+    init(symbolicLinkReparseTarget destination: String) throws {
+        try destination.validateCString()
+        let target = destination.replacingOccurrences(of: "/", with: "\\")
+        let isAbsolute = target.hasPrefix("\\")
+            || (target.first?.isLetter == true && target.dropFirst().first == ":")
+        let wireTarget = isAbsolute ? "\\??\\" + target : target
+        // ReparseDataLength includes 12 bytes of fields and two copies of the UTF-16LE name.
+        guard wireTarget.utf16.count <= (Int(UInt16.max) - 12) / 4 else {
+            throw POSIXError(.invalidArgument, description: "Symbolic link target is too long.")
         }
-
-        var regions: [Data] {
-            let substituteData = substituteName.data(using: .utf16LittleEndian)!
-            let substituteLen = UInt16(substituteData.count)
-            let printData = printName.data(using: .utf16LittleEndian)!
-            let printLen = UInt16(printData.count)
-            return [
-                .init(value: reparseTag),
-                // ReparseDataLength: everything from SubstituteNameOffset to
-                // the end of PathBuffer, i.e. the 12 bytes of offset/length
-                // fields plus the buffer itself ([MS-FSCC] 2.1.2.4).
-                .init(value: UInt16(substituteData.count + printData.count + 12)),
-                .init(value: 0 as UInt16), // reserved
-                .init(value: 0 as UInt16), // substitute offset
-                .init(value: substituteLen),
-                .init(value: UInt16(substituteData.count)), // print offset
-                .init(value: printLen),
-                .init(value: UInt32(isRelative ? 1 : 0)),
-                .init(substituteData),
-                .init(printData),
-            ]
-        }
+        let name = wireTarget.data(using: .utf16LittleEndian)!
+        let length = UInt16(name.count)
+        self.init(capacity: 20 + 2 * name.count)
+        append(value: UInt32(SMB2_REPARSE_TAG_SYMLINK))
+        append(value: 12 + 2 * length)
+        append(value: UInt16(0)) // reserved
+        append(value: UInt16(0)) // substitute offset
+        append(value: length)
+        append(value: length) // print offset
+        append(value: length)
+        append(value: UInt32(isAbsolute ? 0 : 1))
+        append(name)
+        append(name)
     }
 }

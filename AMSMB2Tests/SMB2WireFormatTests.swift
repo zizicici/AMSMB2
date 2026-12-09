@@ -26,26 +26,33 @@ final class SMB2WireFormatTests: XCTestCase {
 
     // MARK: symbolic link reparse buffer
 
-    func test_symbolicLinkReparseDataLength() throws {
-        let reparse = IOCtl.SymbolicLinkReparse(path: "target\\file.txt", isRelative: true)
-        let blob = Data(reparse.regions.joined())
-        let substitute = "target\\file.txt".data(using: .utf16LittleEndian)!
-        let print = "target\\file.txt".data(using: .utf16LittleEndian)!
+    func testSymbolicLinkReparseEncoding() throws {
+        for (target, wireName, isRelative) in [
+            ("target/🍉.txt", #"target\🍉.txt"#, true),
+            ("C:/🍉", #"\??\C:\🍉"#, false),
+        ] {
+            let blob = try Data(symbolicLinkReparseTarget: target)
+            let name = wireName.data(using: .utf16LittleEndian)!
+            let length = UInt8(name.count)
+            let header = Data([
+                0x0C, 0x00, 0x00, 0xA0, 12 + 2 * length, 0, 0, 0,
+                0, 0, length, 0, length, 0, length, 0, isRelative ? 1 : 0, 0, 0, 0,
+            ])
+            XCTAssertEqual(blob, header + name + name)
+            let decoded = try decodeLink(blob)
+            XCTAssertEqual(decoded.substituteName, wireName)
+            XCTAssertEqual(decoded.isRelative, isRelative)
+            XCTAssertEqual(try decodeLink(blob + Data(repeating: 0, count: 8)).substituteName, wireName)
+        }
+    }
 
-        XCTAssertEqual(
-            blob.scanValue(offset: 4, as: UInt16.self),
-            UInt16(12 + substitute.count + print.count),
-            "ReparseDataLength = 12 + PathBuffer, not the bare buffer size"
-        )
-        XCTAssertEqual(blob.scanValue(offset: 16, as: UInt32.self), 1, "relative flag")
-        XCTAssertEqual(blob.count, 20 + substitute.count + print.count, "8-byte reparse header + 12 bytes of fields + buffer")
-
-        // Decode the Swift encoder’s output with the same C decoder used by readlink.
-        let roundtrip = try decodeLink(blob)
-        XCTAssertEqual(roundtrip.substituteName, "target\\file.txt")
-        XCTAssertEqual(roundtrip.isRelative, true)
-        let padded = blob + Data(repeating: 0, count: 8)
-        XCTAssertEqual(try decodeLink(padded).substituteName, "target\\file.txt")
+    func testSymbolicLinkTargetLimitIncludesTheAbsolutePrefix() throws {
+        let target = "/" + String(repeating: "a", count: 16_375)
+        XCTAssertEqual(try Data(symbolicLinkReparseTarget: target).count, 65_540)
+        let client = try SMB2Client()
+        XCTAssertThrowsError(try client.symlink("link", to: target + "a")) {
+            XCTAssertEqual(($0 as? POSIXError)?.code, .EINVAL)
+        }
     }
 
     private func decodeLink(_ data: Data) throws -> (substituteName: String, isRelative: Bool) {
