@@ -211,10 +211,7 @@ read stream).
   client after a successful connect and echo.
 - `monitorItem` on a symlink fails (its `.link` arm is dead, no
   open-as-reparse fallback); `uploadItem` surfaces a CocoaError for
-  unreachable sources;
-  `AsyncThrowingStream(url:)` reads the whole local file synchronously
-  in `init` (test-harness convenience; the read-side network stream
-  is pull-driven since this round).
+  unreachable sources.
 - C build surface: the CMake and SwiftPM shared libraries export the
   ARMv8 internals (like their other ~430 internal exports; autotools
   has a version script and does not), and on non-Apple non-Linux

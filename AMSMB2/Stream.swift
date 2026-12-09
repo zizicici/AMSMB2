@@ -79,38 +79,6 @@ extension OutputStream {
     }
 }
 
-extension AsyncThrowingStream where Element == Data, Failure == any Error {
-    init(url: URL, chunkSize: Int = 1_048_576) {
-        self.init { continuation in
-            do {
-                let fileHandle = try FileHandle(forReadingFrom: url)
-                defer {
-                    try? fileHandle.close()
-                }
-
-                while true {
-                    let data: Data?
-                    if #available(macOS 10.15.4, iOS 13.4, watchOS 6.2, tvOS 13.4, *) {
-                        data = try fileHandle.read(upToCount: chunkSize)
-                    } else {
-                        data = fileHandle.readData(ofLength: chunkSize)
-                    }
-                    if let data = data, !data.isEmpty {
-                        continuation.yield(data)
-                    } else {
-                        break
-                    }
-                }
-                continuation.finish()
-            } catch {
-                continuation.finish(throwing: error)
-            }
-        }
-    }
-    
-
-}
-
 /// A ring for ordinary chunks. An oversized element occupies the buffer by
 /// itself until drained, without being copied into a second allocation.
 struct SMB2UploadBuffer {

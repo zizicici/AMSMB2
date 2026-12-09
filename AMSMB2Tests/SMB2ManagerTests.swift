@@ -881,7 +881,6 @@ class SMB2ManagerTests: XCTestCase, @unchecked Sendable {
         print(#function, "test size:", size)
         let url = dummyFile(size: size)
         let dlURL = url.appendingPathExtension("downloaded")
-        let inputStream = AsyncThrowingStream(url: url)
 
         addTeardownBlock {
             try? FileManager.default.removeItem(at: url)
@@ -890,14 +889,22 @@ class SMB2ManagerTests: XCTestCase, @unchecked Sendable {
         }
 
         try await smb.connectShare(name: share, encrypted: encrypted)
-        try await smb.write(
-            stream: inputStream, toPath: file,
-            progress: { progress -> Bool in
-                XCTAssertGreaterThan(progress, 0)
-                print(#function, "uploaded:", progress, "of", size)
-                return true
-            }
-        )
+        do {
+            let handle = try FileHandle(forReadingFrom: url)
+            defer { try? handle.close() }
+            let inputStream = AsyncThrowingStream<Data, any Error>(unfolding: {
+                guard let chunk = try handle.read(upToCount: 1 << 20), !chunk.isEmpty else { return nil }
+                return chunk
+            })
+            try await smb.write(
+                stream: inputStream, toPath: file,
+                progress: { progress -> Bool in
+                    XCTAssertGreaterThan(progress, 0)
+                    print(#function, "uploaded:", progress, "of", size)
+                    return true
+                }
+            )
+        }
         
         try await smb.downloadItem(
             atPath: file, to: dlURL,
