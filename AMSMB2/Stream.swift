@@ -69,7 +69,7 @@ final class SMBUploadSource<Seq>: @unchecked Sendable where Seq: AsyncSequence, 
     }
 
     deinit {
-        producer?.cancel()
+        close()
     }
 
     var streamStatus: Stream.Status {
@@ -97,38 +97,34 @@ final class SMBUploadSource<Seq>: @unchecked Sendable where Seq: AsyncSequence, 
         withExtendedLifetime(factory) {}
     }
 
-    func close() {
-        close(error: nil)
-    }
-
-    func cancel(with error: any Error = CancellationError()) {
-        close(error: error)
-    }
-
-    func stopForTransport(_ error: any Error) {
-        close(error: error, deferCleanup: true)
-    }
-
-    private func close(error: (any Error)?, deferCleanup: Bool = false) {
+    func close(error: (any Error)? = nil) {
         condition.lock()
-        let discarded = (buffer, makeIterator, theError)
+        guard status != .closed else {
+            condition.unlock()
+            return
+        }
+        let drained = status == .atEnd
+        let discarded = (buffer, makeIterator, theError, producerResult, task: producer)
+        let needsCancellation = producerResult == nil
         if let error { theError = error }
         status = .closed
         buffer = SMB2UploadBuffer()
-        let task = producer
+        producerResult = nil
         makeIterator = nil
         producer = nil
         condition.broadcast()
         condition.unlock()
-        let cleanup: @Sendable () -> Void = { [wake = spaceAvailable.continuation] in
-            // A borrowed element can have a producer-provided deallocator.
+        guard !drained else {
             withExtendedLifetime(discarded) {}
-            // Cancellation can synchronously invoke an upstream termination handler.
-            wake.finish()
-            task?.cancel()
+            return
         }
-        if deferCleanup { DispatchQueue.global().async(execute: cleanup) }
-        else { cleanup() }
+        // Upstream termination handlers and borrowed element deallocators can
+        // wait for the upload or reenter the caller's cancellation queue.
+        DispatchQueue.global().async { [wake = spaceAvailable.continuation] in
+            if needsCancellation { discarded.task?.cancel() }
+            wake.finish()
+            withExtendedLifetime(discarded) {}
+        }
     }
 
     func next(upTo limit: Int) throws -> Data {
@@ -210,6 +206,7 @@ final class SMBUploadSource<Seq>: @unchecked Sendable where Seq: AsyncSequence, 
     private func producerDidFinish(_ result: Result<Void, any Error>) {
         condition.lock()
         defer { condition.unlock() }
+        guard status == .open else { return }
         producerResult = result
         condition.broadcast()
     }

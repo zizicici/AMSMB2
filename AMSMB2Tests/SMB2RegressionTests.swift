@@ -229,6 +229,38 @@ final class SMB2RegressionTests: XCTestCase {
         wait(for: [readDone], timeout: 5)
     }
 
+    func testUploadSourceShutdownReturnsBeforeUpstreamTermination() {
+        for error in [nil, CancellationError()] {
+            let iteratorStarted = expectation(description: "iterator waiting for input")
+            let terminated = expectation(description: "upstream cancellation completed")
+            let closeReturned = DispatchSemaphore(value: 0)
+            let sequence = AsyncStream<Data>(unfolding: {
+                await withTaskCancellationHandler {
+                    iteratorStarted.fulfill()
+                    try? await Task.sleep(nanoseconds: 10_000_000_000)
+                    return nil
+                } onCancel: {
+                    XCTAssertEqual(closeReturned.wait(timeout: .now() + 2), .success)
+                    terminated.fulfill()
+                }
+            })
+            let source = SMBUploadSource(stream: sequence)
+            source.open()
+            wait(for: [iteratorStarted], timeout: 5)
+            source.close(error: error)
+            closeReturned.signal()
+            XCTAssertEqual(source.streamStatus, .closed)
+            XCTAssertThrowsError(try source.next(upTo: 1)) {
+                if error != nil {
+                    XCTAssertTrue($0 is CancellationError)
+                } else {
+                    XCTAssertEqual(($0 as? POSIXError)?.code, .EBADF)
+                }
+            }
+            wait(for: [terminated], timeout: 5)
+        }
+    }
+
     func test_AsyncInputStreamDoesNotSignalEOFWhileProducerYields() {
         let base = AsyncStream<Data> { continuation in
             continuation.yield(Data([1, 2, 3]))

@@ -864,7 +864,8 @@ public class SMB2FileOperations: NSObject, @unchecked Sendable {
     ) {
         let progress = SMBTaskOperation.queuedInput(progress)
         with(completionHandler: completionHandler) { client in
-            try client.cancellation.withUpload(on: client, id: ObjectIdentifier(input), onClose: input.stopForTransport) {
+            try client.cancellation.withUpload(on: client, id: ObjectIdentifier(input),
+                                               onClose: { input.close(error: $0) }) {
                 let length = SMBFileTransfer.uploadChunkSize(chunkSize, client: client)
                 input.open(batchSize: length)
                 defer { input.close() }
@@ -914,7 +915,7 @@ public class SMB2FileOperations: NSObject, @unchecked Sendable {
                        completionHandler: completion)
             }
         } onCancel: {
-            input.cancel()
+            input.close(error: CancellationError())
         }
     }
 
