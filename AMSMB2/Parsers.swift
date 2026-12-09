@@ -11,14 +11,14 @@ import Foundation
 import SMB2
 
 extension String {
-    init(_: SMB2Client, _ dataPtr: UnsafeMutableRawPointer?) throws {
+    init(_: UnsafeMutablePointer<smb2_context>, _ dataPtr: UnsafeMutableRawPointer?) throws {
         self = try String(cString: dataPtr.unwrap().assumingMemoryBound(to: Int8.self))
     }
 }
 
 extension Array where Element == SMB2Share {
-    init(_ client: SMB2Client, _ dataPtr: UnsafeMutableRawPointer?) throws {
-        defer { try? client.withThreadSafeContext { smb2_free_data($0, dataPtr) } }
+    init(_ context: UnsafeMutablePointer<smb2_context>, _ dataPtr: UnsafeMutableRawPointer?) throws {
+        defer { smb2_free_data(context, dataPtr) }
         let reply = try dataPtr.unwrap().assumingMemoryBound(to: smb2_share_enum_reply.self).pointee
         // The wrapper only requests level-1 enumeration.
         guard let info = reply.share_info.info_1 else {
@@ -37,7 +37,7 @@ extension Array where Element == SMB2Share {
 }
 
 extension Array where Element == SMB2FileChangeInfo {
-    init(_ client: SMB2Client, _ dataPtr: UnsafeMutableRawPointer?) throws {
+    init(_ context: UnsafeMutablePointer<smb2_context>, _ dataPtr: UnsafeMutableRawPointer?) throws {
         var result = [SMB2FileChangeInfo]()
         guard let dataPtr else {
             self = result
@@ -47,11 +47,9 @@ extension Array where Element == SMB2FileChangeInfo {
         // owned by the callback receiver (its own sync wrapper frees it);
         // release it once the entries are copied into Swift values.
         defer {
-            try? client.withThreadSafeContext {
-                free_smb2_file_notify_change_information(
-                    $0, dataPtr.assumingMemoryBound(to: smb2_file_notify_change_information.self)
-                )
-            }
+            free_smb2_file_notify_change_information(
+                context, dataPtr.assumingMemoryBound(to: smb2_file_notify_change_information.self)
+            )
         }
         dataPtr.withMemoryRebound(to: smb2_file_notify_change_information.self, capacity: 1) { head in
             // Walk node by node: appending the current node and then
@@ -71,20 +69,7 @@ extension Array where Element == SMB2FileChangeInfo {
 }
 
 extension OpaquePointer {
-    init(_: SMB2Client, _ dataPtr: UnsafeMutableRawPointer?) throws {
+    init(_: UnsafeMutablePointer<smb2_context>, _ dataPtr: UnsafeMutableRawPointer?) throws {
         self = try OpaquePointer(dataPtr.unwrap())
-    }
-}
-
-struct SMB2FileID: RawRepresentable {
-    let rawValue: smb2_file_id
-    
-    init?(rawValue: smb2_file_id) {
-        self.rawValue = rawValue
-    }
-    
-    init(_: SMB2Client, _ dataPtr: UnsafeMutableRawPointer?) throws {
-        self.rawValue = try dataPtr.unwrap().assumingMemoryBound(to: smb2_create_reply.self).pointee
-            .file_id
     }
 }

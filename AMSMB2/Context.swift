@@ -240,9 +240,9 @@ extension SMB2Client {
 extension SMB2Client {
     private final class Reply {
         var status: Int32?
-        var dataHandler: ((UnsafeMutableRawPointer?) -> Void)?
+        var dataHandler: ((UnsafeMutablePointer<smb2_context>, UnsafeMutableRawPointer?) -> Void)?
 
-        func finish(status: Int32, commandData: UnsafeMutableRawPointer?) {
+        func finish(context: UnsafeMutablePointer<smb2_context>?, status: Int32, commandData: UnsafeMutableRawPointer?) {
             defer {
                 dataHandler = nil
                 self.status = status
@@ -253,7 +253,7 @@ extension SMB2Client {
                 // is freed by smb2_free_pdu(). Typed APIs handle any separately owned output.
                 return
             }
-            dataHandler?(commandData)
+            if let context, context.pointee.fd >= 0 { dataHandler?(context, commandData) }
         }
 
         func detachHandler() {
@@ -398,12 +398,9 @@ extension SMB2Client {
     static let generic_handler: smb2_command_cb = { smb2, status, command_data, cbdata in
         guard let cbdata else { return }
         let callbackData = Unmanaged<Reply>.fromOpaque(cbdata).takeUnretainedValue()
-        if (smb2?.pointee.fd ?? -1) < 0 { callbackData.detachHandler() }
-        callbackData.finish(status: status, commandData: command_data)
+        callbackData.finish(context: smb2, status: status, commandData: command_data)
     }
 
-    typealias ContextHandler<R> = (_ client: SMB2Client, _ dataPtr: UnsafeMutableRawPointer?)
-        throws -> R
     typealias UnsafeContextHandler<R> = (
         _ context: UnsafeMutablePointer<smb2_context>, _ dataPtr: UnsafeMutableRawPointer?
     ) throws -> R
@@ -413,7 +410,7 @@ extension SMB2Client {
     /// finishes before returning any caller-owned input or output buffer.
     private func exchange<Value>(
         since start: TimeInterval?, checkBeforeSubmit: Bool,
-        decode: @escaping ContextHandler<Value>,
+        decode: @escaping UnsafeContextHandler<Value>,
         validate: (Int32) throws -> Void,
         submit: UnsafeContextHandler<Int32>
     ) throws -> (Int32, Value) {
@@ -424,7 +421,7 @@ extension SMB2Client {
             smb2_set_timeout(context, nativeTimeout)
             let reply = Reply()
             var decoded: Result<Value, any Error>?
-            reply.dataHandler = { data in decoded = Result { try decode(self, data) } }
+            reply.dataHandler = { context, data in decoded = Result { try decode(context, data) } }
             defer { withExtendedLifetime(reply) {} }
             try SMBTaskOperation.current?.submitting()
             let submission = try submit(context, Unmanaged.passUnretained(reply).toOpaque())
@@ -450,7 +447,7 @@ extension SMB2Client {
     @discardableResult
     func async_await<DataType>(
         since start: TimeInterval? = nil,
-        dataHandler: @escaping ContextHandler<DataType>,
+        dataHandler: @escaping UnsafeContextHandler<DataType>,
         execute handler: UnsafeContextHandler<Int32>
     )
         throws -> (result: Int32, data: DataType)
@@ -478,7 +475,7 @@ extension SMB2Client {
     @discardableResult
     func async_await_pdu<DataType>(
         since start: TimeInterval? = nil,
-        dataHandler: @escaping ContextHandler<DataType>,
+        dataHandler: @escaping UnsafeContextHandler<DataType>,
         execute handler: UnsafeContextHandler<UnsafeMutablePointer<smb2_pdu>?>
     )
         throws -> (status: UInt32, data: DataType)

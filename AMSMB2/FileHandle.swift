@@ -119,8 +119,10 @@ final class SMB2FileHandle: @unchecked Sendable {
         createOptions: CreateOptions = [], since start: TimeInterval? = nil, on client: SMB2Client
     ) throws {
         try path.validateCString()
-        let (_, result) = try path.trimmedPath.withCString { path in
-            try client.async_await_pdu(since: start, dataHandler: SMB2FileID.init) {
+        let (_, fileID) = try path.trimmedPath.withCString { path in
+            try client.async_await_pdu(since: start, dataHandler: { _, reply in
+                try reply.unwrap().assumingMemoryBound(to: smb2_create_reply.self).pointee.file_id
+            }) {
                 context, cbPtr -> UnsafeMutablePointer<smb2_pdu>? in
                 var req = smb2_create_request()
                 req.requested_oplock_level = UInt8(SMB2_OPLOCK_LEVEL_NONE)
@@ -133,7 +135,7 @@ final class SMB2FileHandle: @unchecked Sendable {
                 return smb2_cmd_create_async(context, &req, SMB2Client.generic_handler, cbPtr)
             }
         }
-        try self.init(fileDescriptor: result.rawValue, on: client)
+        try self.init(fileDescriptor: fileID, on: client)
     }
     
     init(fileDescriptor: smb2_file_id, on client: SMB2Client) throws {
@@ -229,21 +231,19 @@ final class SMB2FileHandle: @unchecked Sendable {
 
     /// The server expands short names and returns the spelling stored on disk.
     func normalizedDirectoryPath() throws -> [String]? {
-        let (status, name) = try client.async_await_pdu(dataHandler: { client, data -> String? in
+        let (status, name) = try client.async_await_pdu(dataHandler: { context, data -> String? in
             guard let data else { return nil }
             let reply = data.assumingMemoryBound(to: smb2_query_info_reply.self).pointee
-            return try client.withThreadSafeContext { context in
-                defer { smb2_free_data(context, reply.output_buffer) }
-                let info = try reply.output_buffer.unwrap().assumingMemoryBound(to: smb2_file_name_info.self).pointee
-                guard reply.output_buffer_length >= 4, info.file_name_length <= reply.output_buffer_length - 4
-                else { throw POSIXError(.EIO) }
-                // Samba can return a successful response with an empty name for the share root.
-                guard info.file_name_length != 0 else { return nil }
-                guard let pointer = info.name,
-                      let name = String(validatingCString: UnsafeRawPointer(pointer).assumingMemoryBound(to: CChar.self)),
-                      name.utf16.count * 2 == info.file_name_length else { throw POSIXError(.EIO) }
-                return name
-            }
+            defer { smb2_free_data(context, reply.output_buffer) }
+            let info = try reply.output_buffer.unwrap().assumingMemoryBound(to: smb2_file_name_info.self).pointee
+            guard reply.output_buffer_length >= 4, info.file_name_length <= reply.output_buffer_length - 4
+            else { throw POSIXError(.EIO) }
+            // Samba can return a successful response with an empty name for the share root.
+            guard info.file_name_length != 0 else { return nil }
+            guard let pointer = info.name,
+                  let name = String(validatingCString: UnsafeRawPointer(pointer).assumingMemoryBound(to: CChar.self)),
+                  name.utf16.count * 2 == info.file_name_length else { throw POSIXError(.EIO) }
+            return name
         }) { context, callback in
             var request = smb2_query_info_request()
             request.info_type = UInt8(SMB2_0_INFO_FILE)
@@ -386,10 +386,10 @@ final class SMB2FileHandle: @unchecked Sendable {
     /// Requests an SMB2 server-side-copy resume key for this open file.
     func requestResumeKey() throws -> smb2_srv_copychunk_resume_key {
         let (_, key) = try client.async_await(
-            dataHandler: { client, ptr -> smb2_srv_copychunk_resume_key in
+            dataHandler: { context, ptr -> smb2_srv_copychunk_resume_key in
                 let key = try ptr.unwrap()
                     .assumingMemoryBound(to: smb2_srv_copychunk_resume_key.self).pointee
-                try client.withThreadSafeContext { smb2_free_data($0, ptr) }
+                smb2_free_data(context, ptr)
                 return key
             }
         ) { context, cbPtr -> Int32 in
@@ -435,27 +435,25 @@ final class SMB2FileHandle: @unchecked Sendable {
         let remaining = limit - entries.count
         // Even with a tiny remaining budget, leave space for a maximum-length name.
         let byteLimit = UInt32(max(4096, min(remaining, 131_072) * 80))
-        let (status, page) = try client.async_await_pdu(since: start, dataHandler: { client, pointer -> [SMB2DirectoryEntry] in
+        let (status, page) = try client.async_await_pdu(since: start, dataHandler: { context, pointer -> [SMB2DirectoryEntry] in
             guard let pointer else { return [] }
             guard remaining > 0 else { throw POSIXError(.EFBIG) }
-            return try client.withThreadSafeContext { context in
-                var dir: UnsafeMutablePointer<smb2dir>?
-                let reply = pointer.assumingMemoryBound(to: smb2_query_directory_reply.self)
-                guard reply.pointee.output_buffer_length <= byteLimit else { throw POSIXError(.EIO) }
-                let result = amsmb2_decode_directory_page(context, reply, &dir)
-                try POSIXError.throwIfError(result, description: client.errorString)
-                defer { smb2_closedir(context, dir) }
-                var page = [SMB2DirectoryEntry]()
-                while let entry = smb2_readdir(context, dir)?.pointee {
-                    guard page.count < remaining else { throw POSIXError(.EFBIG) }
-                    guard let name = String(validatingCString: try entry.name.unwrap()),
-                          !name.isEmpty, name.rangeOfCharacter(from: .pathSeparator) == nil else {
-                        throw POSIXError(.EIO)
-                    }
-                    page.append(.init(name: name, st: entry.st))
+            var dir: UnsafeMutablePointer<smb2dir>?
+            let reply = pointer.assumingMemoryBound(to: smb2_query_directory_reply.self)
+            guard reply.pointee.output_buffer_length <= byteLimit else { throw POSIXError(.EIO) }
+            let result = amsmb2_decode_directory_page(context, reply, &dir)
+            try POSIXError.throwIfError(result, description: smb2_get_error(context).map(String.init(cString:)))
+            defer { smb2_closedir(context, dir) }
+            var page = [SMB2DirectoryEntry]()
+            while let entry = smb2_readdir(context, dir)?.pointee {
+                guard page.count < remaining else { throw POSIXError(.EFBIG) }
+                guard let name = String(validatingCString: try entry.name.unwrap()),
+                      !name.isEmpty, name.rangeOfCharacter(from: .pathSeparator) == nil else {
+                    throw POSIXError(.EIO)
                 }
-                return page
+                page.append(.init(name: name, st: entry.st))
             }
+            return page
         }) { context, callback in
             var request = smb2_query_directory_request()
             request.file_information_class = UInt8(SMB2_FILE_ID_FULL_DIRECTORY_INFORMATION)
@@ -493,9 +491,9 @@ final class SMB2FileHandle: @unchecked Sendable {
         var input = Data(reparse.regions.joined())
         // The IOCTL PDU borrows its input until the exchange completes.
         _ = try input.withUnsafeMutableBytes { buffer in
-            try client.async_await_pdu(dataHandler: { client, replyPointer in
+            try client.async_await_pdu(dataHandler: { context, replyPointer in
                 let reply = try replyPointer.unwrap().assumingMemoryBound(to: smb2_ioctl_reply.self)
-                try client.withThreadSafeContext { smb2_free_data($0, reply.pointee.output) }
+                smb2_free_data(context, reply.pointee.output)
             }) { context, cbPtr in
                 var request = smb2_ioctl_request()
                 request.ctl_code = UInt32(SMB2_FSCTL_SET_REPARSE_POINT)

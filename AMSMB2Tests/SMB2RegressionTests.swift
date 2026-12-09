@@ -971,7 +971,7 @@ final class SMB2RegressionTests: XCTestCase {
 
         // The initializer takes ownership of the chain and frees it via
         // free_smb2_file_notify_change_information(); do not touch it after.
-        let changes = try [SMB2FileChangeInfo](client, first)
+        let changes = try client.withThreadSafeContext { try [SMB2FileChangeInfo]($0, first) }
         // Exactly one entry per node: the old loop duplicated the first and
         // dropped the last.
         XCTAssertEqual(changes.count, 3)
