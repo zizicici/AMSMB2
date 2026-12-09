@@ -347,6 +347,25 @@ final class SMB2RegressionTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: url), original)
     }
 
+    func testDownloadToFIFOReportsAClosedReader() throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        guard mkfifo(url.path, 0o600) == 0 else { throw POSIXError(.EIO) }
+        defer { try? FileManager.default.removeItem(at: url) }
+        let reader = try FileDescriptor.open(url.path, .readOnly, options: .nonBlocking)
+        var readerClosed = false
+        defer { if !readerClosed { try? reader.close() } }
+        try url.writeDownloadedFile { write in
+            try write(Data([1]))
+            var byte: UInt8 = 0
+            XCTAssertEqual(try withUnsafeMutableBytes(of: &byte) { try reader.read(into: $0) }, 1)
+            XCTAssertEqual(byte, 1)
+            try reader.close()
+            readerClosed = true
+            XCTAssertThrowsError(try write(Data([2])))
+            return nil
+        }
+    }
+
     func testPrematureDownloadEOFPreservesUnwrittenLocalBytes() throws {
         let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: url) }

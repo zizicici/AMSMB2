@@ -332,7 +332,13 @@ extension URL {
                 throw POSIXError(Errno(rawValue: errno), description: nil)
             }
             let handle = FileHandle(fileDescriptor: file.rawValue, closeOnDealloc: false)
-            let written = try copy { try handle.write(contentsOf: $0) }
+            let written = try copy { data in
+                if info.st_mode & S_IFMT == S_IFIFO {
+                    try handle.writeToFIFO(data)
+                } else {
+                    try handle.write(contentsOf: data)
+                }
+            }
             // Preserve links to this inode. A mounted SMB path can refer to our source.
             if let written, info.st_mode & S_IFMT == S_IFREG, info.st_size > written {
                 try handle.truncate(atOffset: UInt64(written))
@@ -359,6 +365,39 @@ extension URL {
             return bytes.prefix(10).allSatisfy({ $0 == 0 }) && bytes[10] == 255 &&
                 bytes[11] == 255 && bytes[12] == 127
         }
+    }
+}
+
+private extension FileHandle {
+    /// Report a closed pipe reader as a write error without changing the application's signal handler.
+    func writeToFIFO(_ data: Data) throws {
+        #if canImport(Darwin)
+        guard fcntl(fileDescriptor, F_SETNOSIGPIPE, 1) == 0 else {
+            throw POSIXError(Errno(rawValue: errno), description: nil)
+        }
+        #else
+        var pipeSignal = sigset_t()
+        sigemptyset(&pipeSignal)
+        sigaddset(&pipeSignal, SIGPIPE)
+        var previous = sigset_t()
+        let error = pthread_sigmask(SIG_BLOCK, &pipeSignal, &previous)
+        guard error == 0 else { throw POSIXError(Errno(rawValue: error), description: nil) }
+        defer { pthread_sigmask(SIG_SETMASK, &previous, nil) }
+        var pending = sigset_t()
+        guard sigpending(&pending) == 0 else { throw POSIXError(Errno(rawValue: errno), description: nil) }
+        // Leave a caller's pre-existing blocked or pending signal alone.
+        if sigismember(&previous, SIGPIPE) == 0, sigismember(&pending, SIGPIPE) == 0 {
+            do {
+                try write(contentsOf: data)
+            } catch {
+                var zero = timespec()
+                while sigtimedwait(&pipeSignal, nil, &zero) == -1 && errno == EINTR {}
+                throw error
+            }
+            return
+        }
+        #endif
+        try write(contentsOf: data)
     }
 }
 
