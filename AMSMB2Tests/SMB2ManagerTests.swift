@@ -946,6 +946,34 @@ class SMB2ManagerTests: XCTestCase, @unchecked Sendable {
         XCTAssert(FileManager.default.contentsEqual(atPath: url.path, andPath: dlURL.path))
     }
     
+    func testForcedDisconnectWakesAnUploadWaitingForMoreInput() async throws {
+        let smb = try XCTUnwrap(SMB2Manager(url: server, credential: credential))
+        try await smb.connectShare(name: share, encrypted: encrypted)
+        let path = fileName()
+        let input = AsyncStream<Data>.makeStream()
+        defer { input.continuation.finish() }
+        let wrote = expectation(description: "first chunk written")
+        let ended = expectation(description: "upload completed with an error")
+        smb.write(stream: input.stream, toPath: path, progress: { _ in
+            wrote.fulfill()
+            return true
+        }) { error in
+            XCTAssertNotNil(error)
+            ended.fulfill()
+        }
+        input.continuation.yield(Data([1]))
+        await fulfillment(of: [wrote], timeout: 10)
+        try await smb.disconnectShare()
+        try await smb.connectShare(name: share, encrypted: encrypted)
+        try await smb.removeFile(atPath: path)
+        let closed = expectation(description: "next session disconnected gracefully")
+        smb.disconnectShare(gracefully: true) { error in
+            XCTAssertNil(error)
+            closed.fulfill()
+        }
+        await fulfillment(of: [ended, closed], timeout: 10)
+    }
+
     func testCancelledUploadWakesReaderAndAllowsGracefulDisconnect() async throws {
         let smb = SMB2Manager(url: server, credential: credential)!
         let path = fileName()

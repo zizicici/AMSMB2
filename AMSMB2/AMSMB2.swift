@@ -371,7 +371,6 @@ public class SMB2Manager: NSObject, NSSecureCoding, Codable, NSCopying, CustomRe
         clientLock.lock()
         let target = session
         let submitted = requests
-        if !gracefully { submitted.cancellation.cancel() }
         let next = Requests()
         // A later graceful disconnect also waits for still-running work from an
         // earlier retirement. New operations can start immediately on their own connection.
@@ -392,6 +391,7 @@ public class SMB2Manager: NSObject, NSSecureCoding, Codable, NSCopying, CustomRe
                 }
             }
         } else {
+            submitted.cancellation.cancel(on: q)
             q.async {
                 target?.client.destroyContext()
                 completionHandler?(nil)
@@ -1287,10 +1287,13 @@ public class SMB2Manager: NSObject, NSSecureCoding, Codable, NSCopying, CustomRe
         _ input: AsyncInputStream<S>, toPath path: String, chunkSize: Int,
         progress: WriteProgressHandler, completionHandler: SimpleCompletionHandler
     ) {
-        with(completionHandler: completionHandler) { client in
-            if let error = input.streamError { throw error }
-            try self.write(client: client, from: input, toPath: path, chunkSize: chunkSize, progress: progress)
-        }
+        perform({ requests, target in
+            let client = try (target?.client).unwrap()
+            try requests.cancellation.withHandler(for: ObjectIdentifier(input), onCancel: { input.cancel() }) {
+                if let error = input.streamError { throw error }
+                try self.write(client: client, from: input, toPath: path, chunkSize: chunkSize, progress: progress)
+            }
+        }, completion: Self.simpleResult(completionHandler))
     }
 
     /**

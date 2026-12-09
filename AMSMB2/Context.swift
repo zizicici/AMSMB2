@@ -54,14 +54,32 @@ final class SMB2Client: CustomReflectable, @unchecked Sendable {
 
     final class Cancellation: @unchecked Sendable {
         private let lock = NSLock()
-        private var cancelled = false
+        // nil after retirement. Readers may already be blocked waiting for a producer.
+        private var handlers: [ObjectIdentifier: @Sendable () -> Void]? = [:]
 
-        func cancel() {
-            lock.withLock { cancelled = true }
+        func cancel(on queue: DispatchQueue) {
+            let pending = lock.withLock {
+                let pending = handlers
+                handlers = nil
+                return pending
+            }
+            if let pending {
+                for stop in pending.values { queue.async(execute: stop) }
+            }
         }
 
         func check() throws {
-            if lock.withLock({ cancelled }) { throw POSIXError(.ECANCELED) }
+            if lock.withLock({ handlers == nil }) { throw POSIXError(.ECANCELED) }
+        }
+
+        func withHandler(for id: ObjectIdentifier, onCancel: @escaping @Sendable () -> Void,
+                         perform: () throws -> Void) throws {
+            try lock.withLock {
+                guard handlers != nil else { throw POSIXError(.ECANCELED) }
+                handlers?[id] = onCancel
+            }
+            defer { _ = lock.withLock { handlers?.removeValue(forKey: id) } }
+            try perform()
         }
     }
 
