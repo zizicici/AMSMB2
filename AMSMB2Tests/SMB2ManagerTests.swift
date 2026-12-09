@@ -155,17 +155,23 @@ class SMB2ManagerTests: XCTestCase, @unchecked Sendable {
         let manager = try XCTUnwrap(SMB2Manager(url: server, credential: credential))
         try await manager.connectShare(name: share, encrypted: encrypted)
         let path = UUID().uuidString
-        try await manager.write(data: Data([42]), toPath: path, progress: nil)
+        let payload = randomData(size: 9 * 1_048_576 + 1)
+        try await manager.write(data: payload, toPath: path, progress: nil)
         addTeardownBlock { try? await manager.removeFile(atPath: path) }
         let session = try await manager.openSession(name: share, encrypted: encrypted)
-        let stream: AsyncThrowingStream<Data, any Error> = session.contents(atPath: path)
+        let stream: AsyncThrowingStream<Data, any Error> = session.contents(atPath: path, range: (payload.count - 1)...)
         var first = stream.makeAsyncIterator()
         let byte = try await first.next()
-        XCTAssertEqual(byte, Data([42]))
+        XCTAssertEqual(byte, payload.suffix(1))
 
         let gate = DispatchSemaphore(value: 0)
         session.client.enqueueNative { _ = gate.wait(timeout: .now() + 15) }
         defer { gate.signal() }
+        let collected = expectation(description: "Admitted read delivers all chunks while closing")
+        session.contents(atPath: path, progress: nil) { result in
+            XCTAssertEqual(try? result.get(), payload)
+            collected.fulfill()
+        }
         let closing = Task { try await session.close() }
         let deadline = ProcessInfo.processInfo.systemUptime + 5
         while (try? session.begin()) != nil {
@@ -183,6 +189,7 @@ class SMB2ManagerTests: XCTestCase, @unchecked Sendable {
         await fulfillment(of: [rejected], timeout: 3)
         gate.signal()
         try await closing.value
+        await fulfillment(of: [collected], timeout: 5)
     }
 
     func testConnectUsingURLCredentials() async throws {

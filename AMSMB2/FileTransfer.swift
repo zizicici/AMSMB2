@@ -33,12 +33,7 @@ enum SMBFileTransfer {
     typealias WriteProgressHandler = SMB2FileOperations.WriteProgressHandler
     typealias DataInput = (data: Data, progress: WriteProgressHandler)
 
-    static func read(
-        client: SMB2Client, path: String, range: Range<Int64> = 0..<Int64.max,
-        to destination: SMB2DownloadDestination, progress: () throws -> ReadProgressHandler
-    ) throws {
-        let file = try SMB2FileHandle(forReadingAtPath: path, on: client)
-        defer { try? file.close() }
+    private static func prepareRead(_ file: SMB2FileHandle, range: Range<Int64>) throws -> Int64 {
         let filesize = Int64(clamping: try file.initialReadSize)
         // Both operands are non-negative here (int64Range clamps negative
         // lower bounds to 0), so the subtraction cannot overflow.
@@ -46,8 +41,55 @@ enum SMBFileTransfer {
         let size = min(length, filesize - range.lowerBound)
 
         if size > 0 { try file.seek(offset: range.lowerBound, from: .start) }
+        return size
+    }
+
+    static func read(
+        client: SMB2Client, path: String, range: Range<Int64> = 0..<Int64.max,
+        to destination: SMB2DownloadDestination, progress: () throws -> ReadProgressHandler
+    ) throws {
+        let file = try SMB2FileHandle(forReadingAtPath: path, on: client)
+        defer { try? file.close() }
+        let size = try prepareRead(file, range: range)
         try destination.copyContents(length: size, chunkSize: file.optimizedReadSize,
                                      read: file.read(length:), progress: progress())
+    }
+
+    // All accesses to this accumulator run on the session's native queue.
+    private final class Contents: @unchecked Sendable {
+        var data = Data()
+        var range: SMBTransferRange
+        init(length: Int64) { range = SMBTransferRange(end: length) }
+    }
+
+    static func collect(client: SMB2Client, path: String, range: Range<Int64>,
+                        finish: @escaping @Sendable (Result<Data, any Error>) -> Void) throws {
+        let file = try SMB2FileHandle(forReadingAtPath: path, on: client)
+        let contents: Contents
+        do { contents = try Contents(length: prepareRead(file, range: range)) }
+        catch {
+            try? file.close()
+            throw error
+        }
+        let chunkSize = file.optimizedReadSize
+        let task = SMBTaskOperation.current
+        @Sendable func readNext() {
+            let result: Result<Data, any Error>
+            do {
+                if let chunk = try contents.range.read(upTo: chunkSize, using: file.read(length:)) {
+                    if contents.data.isEmpty { contents.data = chunk.data } else { contents.data.append(chunk.data) }
+                    if contents.range.offset < contents.range.end {
+                        // Yield between chunks so large reads share the connection with other requests.
+                        client.enqueueNative { SMBTaskOperation.$current.withValue(task) { readNext() } }
+                        return
+                    }
+                }
+                result = .success(contents.data)
+            } catch { result = .failure(error) }
+            try? file.close()
+            finish(result)
+        }
+        readNext()
     }
 
     static func uploadChunkSize(_ requested: Int = 0, client: SMB2Client) -> Int {

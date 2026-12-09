@@ -51,6 +51,16 @@ public class SMB2FileOperations: NSObject, @unchecked Sendable {
         onNativeOwner: Bool = false, completionHandler: @Sendable @escaping (Result<T, any Error>) -> Void,
         handler: @Sendable @escaping (_ client: SMB2Client) throws -> T
     ) {
+        startOperation(onNativeOwner: onNativeOwner, completionHandler: completionHandler) { client, finish in
+            finish(.success(try handler(client)))
+        }
+    }
+
+    /// Keep the operation admitted until its last step completes, including across native queue turns.
+    private func startOperation<T: Sendable>(
+        onNativeOwner: Bool, completionHandler: @Sendable @escaping (Result<T, any Error>) -> Void,
+        handler: @Sendable @escaping (SMB2Client, @escaping @Sendable (Result<T, any Error>) -> Void) throws -> Void
+    ) {
         let task = SMBTaskOperation.caller
         let session: SMBSession
         do {
@@ -62,14 +72,16 @@ public class SMB2FileOperations: NSObject, @unchecked Sendable {
             q.async { completionHandler(.failure(error)) }
             return
         }
-        let execute: @Sendable () -> Void = { [q] in
-            let result = Result {
-                try task?.check()
-                guard session.client.isActive else { throw POSIXError(.ENOTCONN) }
-                return try SMBTaskOperation.$current.withValue(task) { try handler(session.client) }
-            }
+        let finish: @Sendable (Result<T, any Error>) -> Void = { [q] result in
             session.operations.leave()
             q.async { completionHandler(result) }
+        }
+        let execute: @Sendable () -> Void = {
+            do {
+                try task?.check()
+                guard session.client.isActive else { throw POSIXError(.ENOTCONN) }
+                try SMBTaskOperation.$current.withValue(task) { try handler(session.client, finish) }
+            } catch { finish(.failure(error)) }
         }
         if onNativeOwner { session.client.enqueueNative(execute) }
         else { q.async(execute: execute) }
@@ -586,6 +598,14 @@ public class SMB2FileOperations: NSObject, @unchecked Sendable {
         completionHandler: @Sendable @escaping (_ result: Result<Data, any Error>) -> Void
     ) where R.Bound: FixedWidthInteger {
         let bounds = range == nil ? 0..<Int64.max : range?.int64Range
+        if progress == nil {
+            startOperation(onNativeOwner: true, completionHandler: completionHandler) { client, finish in
+                guard let bounds else { throw POSIXError(.EINVAL) }
+                guard !bounds.isEmpty else { return finish(.success(Data())) }
+                try SMBFileTransfer.collect(client: client, path: path, range: bounds, finish: finish)
+            }
+            return
+        }
         let progress = SMBTaskOperation.queuedInput(progress)
         with(completionHandler: completionHandler) { client in
             guard let range = bounds else { throw POSIXError(.EINVAL) }
