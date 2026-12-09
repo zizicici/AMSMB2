@@ -257,7 +257,7 @@ extension CharacterSet {
 }
 
 enum SMB2DownloadDestination {
-    case stream(OutputStream)
+    case collect((Data) -> Void)
     case file(URL)
 
     func copyContents(length: Int64, chunkSize: Int, read: (Int) throws -> Data,
@@ -287,8 +287,8 @@ enum SMB2DownloadDestination {
         }
 
         switch self {
-        case let .stream(stream):
-            try stream.withOpenStream { _ = try copy(write: stream.writeAll) }
+        case let .collect(append):
+            _ = try copy(write: append)
         case let .file(url):
             try url.writeDownloadedFile(copy)
         }

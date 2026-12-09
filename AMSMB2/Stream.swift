@@ -9,42 +9,6 @@
 
 import Foundation
 
-extension Stream {
-    func withOpenStream(_ handler: () throws -> Void) throws {
-        let shouldCloseStream = streamStatus == .notOpen
-        if shouldCloseStream {
-            open()
-        }
-        defer {
-            if shouldCloseStream {
-                close()
-            }
-        }
-        if streamStatus == .error { throw streamError ?? POSIXError(.EIO) }
-        try handler()
-    }
-    
-
-}
-
-extension OutputStream {
-    func writeAll(_ data: Data) throws {
-        try data.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
-            let bytes = raw.bindMemory(to: UInt8.self)
-            guard let start = bytes.baseAddress else { return }
-            var offset = 0
-            while offset < bytes.count {
-                let remaining = bytes.count - offset
-                let count = write(start.advanced(by: offset), maxLength: remaining)
-                guard count > 0, count <= remaining else {
-                    throw streamError ?? POSIXError(.ioError, description: "Output stream could not complete the write.")
-                }
-                offset += count
-            }
-        }
-    }
-}
-
 /// Coalesce small elements in one writable batch. A reader can drain the
 /// previous batch without shifting unread bytes or wrapping a ring buffer.
 struct SMB2UploadBuffer {

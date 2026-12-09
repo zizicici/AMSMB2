@@ -386,19 +386,23 @@ final class SMB2RegressionTests: XCTestCase {
         }
     }
 
-    func testOutputStreamWritesEveryByteAfterShortWrites() throws {
-        final class PartialOutput: OutputStream {
-            var received = Data()
-            override func write(_ buffer: UnsafePointer<UInt8>, maxLength len: Int) -> Int {
-                let count = min(3, len)
-                received.append(buffer, count: count)
-                return count
-            }
+    func testMemoryDownloadCollectsShortReadsUntilEOFOrProgressStops() throws {
+        for keepReading in [true, false] {
+            var chunks = [Data([1, 2]), Data([3]), Data()].makeIterator()
+            var contents = Data()
+            var reads = 0
+            try SMB2DownloadDestination.collect { contents.append($0) }.copyContents(
+                length: 8, chunkSize: 4, read: { _ in
+                    reads += 1
+                    return try XCTUnwrap(chunks.next())
+                }, progress: { _, total in
+                    XCTAssertEqual(total, 8)
+                    return keepReading
+                }
+            )
+            XCTAssertEqual(contents, keepReading ? Data([1, 2, 3]) : Data([1, 2]))
+            XCTAssertEqual(reads, keepReading ? 3 : 1)
         }
-        let output = PartialOutput(toMemory: ())
-        let data = Data(0..<20)
-        try output.writeAll(data)
-        XCTAssertEqual(output.received, data)
     }
 
     func testDebugOutputRedactsURLPassword() throws {

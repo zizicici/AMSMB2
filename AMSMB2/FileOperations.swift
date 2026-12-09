@@ -611,11 +611,11 @@ public class SMB2FileOperations: NSObject, @unchecked Sendable {
                 return Data()
             }
 
-            let stream = OutputStream.toMemory()
+            var contents = Data()
             try SMBFileTransfer.read(
-                client: client, path: path, range: range, to: .stream(stream), progress: progress
+                client: client, path: path, range: range, to: .collect { contents.append($0) }, progress: progress
             )
-            return try (stream.property(forKey: .dataWrittenToMemoryStreamKey) as? Data).unwrap()
+            return contents
         }
     }
 
