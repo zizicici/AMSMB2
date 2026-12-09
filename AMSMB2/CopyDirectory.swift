@@ -36,10 +36,10 @@ struct SMB2CopyDirectory {
         }
         defer { try? parent.close() }
         let parentID = try metadata { try parent.fstat().smb2_ino } ?? 0
-        var parentInSource = parentID != 0 && parentID == sourceID
+        if parentID != 0, parentID == sourceID { throw POSIXError(.EINVAL) }
         var total: Int64 = 0
-        let entries = try SMB2Directory.map(client: client, path: path, recursive: recursive) { relativePath, entry in
-            if matchesParent(entry.st, id: parentID) { parentInSource = true }
+        let entries = try SMB2Directory.map(client: client, path: path, recursive: recursive, root: source) { relativePath, entry in
+            if matchesParent(entry.st, id: parentID) { throw POSIXError(.EINVAL) }
             if countBytes, !entry.st.isDirectory {
                 var size = entry.st.smb2_size
                 if entry.st.resourceType == .link {
@@ -51,7 +51,6 @@ struct SMB2CopyDirectory {
             }
             return Entry(path: relativePath, isDirectory: entry.st.isDirectory)
         }
-        if parentInSource { throw POSIXError(.EINVAL) }
         if parentPath.isEmpty, parentID != 0, sourceID != 0 {
             try client.mkdir(destination)
             return (entries, total)

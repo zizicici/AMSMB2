@@ -87,7 +87,7 @@ extension SMB2Directory {
 
     /// Visit each directory before its descendants, in the order used by contentsOfDirectory.
     static func map<T>(
-        client: SMB2Client, path: String, recursive: Bool,
+        client: SMB2Client, path: String, recursive: Bool, root: SMB2FileHandle? = nil,
         transform: (String, SMB2DirectoryEntry) throws -> T
     ) throws -> [T] {
         var contents = [T]()
@@ -97,10 +97,13 @@ extension SMB2Directory {
             if recursive {
                 try Self.checkRecursiveListingBudget(entries: contents.count, pathUTF16Count: current.utf16.count)
             }
-            let entries = try read(
-                current.trimmedPath, on: client,
-                maxEntries: recursive ? Self.recursiveListingMaxEntries - contents.count : nil
-            )
+            let maxEntries = recursive ? Self.recursiveListingMaxEntries - contents.count : nil
+            let entries: [SMB2DirectoryEntry]
+            if parent.isEmpty, let root {
+                entries = try read(root, on: client, maxEntries: maxEntries)
+            } else {
+                entries = try read(current.trimmedPath, on: client, maxEntries: maxEntries)
+            }
             var subdirectories = [String]()
             for entry in entries where entry.name != "." && entry.name != ".." {
                 let relativePath = parent.isEmpty ? entry.name : parent + "/" + entry.name
