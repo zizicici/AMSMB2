@@ -120,7 +120,6 @@ final class SMB2FileHandle: @unchecked Sendable {
 
     convenience init(
         path: String,
-        opLock: OpLock = .none,
         impersonation: ImpersonationLevel = .impersonation,
         desiredAccess: Access = [.read, .write, .synchronize],
         fileAttributes: Attributes = [],
@@ -129,12 +128,11 @@ final class SMB2FileHandle: @unchecked Sendable {
         createOptions: CreateOptions = [], since start: TimeInterval? = nil, on client: SMB2Client
     ) throws {
         try path.validateCString()
-        var leaseData = opLock.leaseContext.map { Data($0.regions.joined()) } ?? .init()
         let (_, result) = try path.trimmedPath.withCString { path in
             try client.async_await_pdu(since: start, dataHandler: SMB2FileID.init) {
                 context, cbPtr -> UnsafeMutablePointer<smb2_pdu>? in
                 var req = smb2_create_request()
-                req.requested_oplock_level = opLock.lockLevel
+                req.requested_oplock_level = UInt8(SMB2_OPLOCK_LEVEL_NONE)
                 req.impersonation_level = impersonation.rawValue
                 req.desired_access = desiredAccess.rawValue
                 req.file_attributes = fileAttributes.rawValue
@@ -142,11 +140,7 @@ final class SMB2FileHandle: @unchecked Sendable {
                 req.create_disposition = createDisposition.rawValue
                 req.create_options = createOptions.rawValue
                 req.name = path
-                return leaseData.withUnsafeMutableBytes {
-                    req.create_context = $0.count > 0 ? $0.baseAddress?.assumingMemoryBound(to: UInt8.self) : nil
-                    req.create_context_length = UInt32($0.count)
-                    return smb2_cmd_create_async(context, &req, SMB2Client.generic_handler, cbPtr)
-                }
+                return smb2_cmd_create_async(context, &req, SMB2Client.generic_handler, cbPtr)
             }
         }
         try self.init(fileDescriptor: result.rawValue, on: client)
@@ -155,12 +149,10 @@ final class SMB2FileHandle: @unchecked Sendable {
     convenience init(
         path: String, _ mode: FileDescriptor.AccessMode,
         options: FileDescriptor.OpenOptions = .init(),
-        lock: OpLock = .none,
         on client: SMB2Client
     ) throws {
         try self.init(
             path: path,
-            opLock: lock,
             desiredAccess: .init(mode, options: options),
             shareAccess: .init(mode),
             createDisposition: .init(options: options),
@@ -193,22 +185,13 @@ final class SMB2FileHandle: @unchecked Sendable {
     private init(
         _ path: String, _ mode: FileDescriptor.AccessMode,
         options: FileDescriptor.OpenOptions = .init(),
-        lock: OpLock = .none,
         on client: SMB2Client
     ) throws {
         try path.validateCString()
         let (_, handle) = try client.async_await(dataHandler: OpaquePointer.init) {
             context, cbPtr -> Int32 in
             let flags = mode.rawValue | options.rawValue
-            var leaseKey = lock.leaseContext.map { Data(value: $0.key) } ?? Data()
-            return leaseKey.withUnsafeMutableBytes {
-                smb2_open_async_with_oplock_or_lease(
-                    context, path.trimmedPath, flags,
-                    lock.lockLevel, lock.leaseState.rawValue,
-                    !$0.isEmpty ? $0.baseAddress : nil,
-                    SMB2Client.generic_handler, cbPtr
-                )
-            }
+            return smb2_open_async(context, path.trimmedPath, flags, SMB2Client.generic_handler, cbPtr)
         }
         self.client = client
         self.handle = handle
@@ -619,60 +602,6 @@ extension SMB2FileHandle {
         static let noScrubData = Self(rawValue: SMB2_FILE_ATTRIBUTE_NO_SCRUB_DATA)
     }
     
-    struct LeaseState: OptionSet, Sendable {
-        var rawValue: UInt32
-        
-        init(rawValue: UInt32) {
-            self.rawValue = rawValue
-        }
-        
-        static let none = Self(rawValue: SMB2_LEASE_NONE)
-        static let readCaching = Self(rawValue: SMB2_LEASE_READ_CACHING)
-        static let handleCaching = Self(rawValue: SMB2_LEASE_HANDLE_CACHING)
-        static let writeCaching = Self(rawValue: SMB2_LEASE_WRITE_CACHING)
-    }
-    
-    enum OpLock: Sendable {
-        case none
-        case ii
-        case exclusive
-        case batch
-        case lease(state: LeaseState, key: UUID)
-        
-        var lockLevel: UInt8 {
-            switch self {
-            case .none:
-                .init(SMB2_OPLOCK_LEVEL_NONE)
-            case .ii:
-                .init(SMB2_OPLOCK_LEVEL_II)
-            case .exclusive:
-                .init(SMB2_OPLOCK_LEVEL_EXCLUSIVE)
-            case .batch:
-                .init(SMB2_OPLOCK_LEVEL_BATCH)
-            case .lease:
-                .init(SMB2_OPLOCK_LEVEL_LEASE)
-            }
-        }
-        
-        var leaseState: LeaseState {
-            switch self {
-            case .lease(let state, _):
-                state
-            default:
-                .none
-            }
-        }
-        
-        var leaseContext: CreateLeaseContext? {
-            switch self {
-            case .lease(let state, let key):
-                .init(state: state, key: key)
-            default:
-                nil
-            }
-        }
-    }
-    
     struct ImpersonationLevel: RawRepresentable, Hashable, Sendable {
         var rawValue: UInt32
         
@@ -862,53 +791,6 @@ extension SMB2FileHandle {
         static let openForFreeSpaceQuery = Self(rawValue: SMB2_FILE_OPEN_FOR_FREE_SPACE_QUERY)
     }
     
-    struct CreateLeaseContext: EncodableArgument {
-        typealias Element = UInt8
-
-        private static let headerLength = 24
-
-        /// The create-context name is defined in network byte order
-        /// ([MS-SMB2] 2.2.13.2), unlike every other SMB2 integer field.
-        private static let name: [UInt8] = [0x52, 0x71, 0x4c, 0x73] // "RqLs"
-
-        var state: LeaseState
-        var key: UUID
-        var parentKey: UUID?
-
-        var regions: [Data] {
-            // Without a parent key this is a plain V1 lease context
-            // (DataLength 32); with one it is the V2 form (DataLength 52) —
-            // the two share the "RqLs" name and are told apart only by
-            // DataLength. V1 requires LeaseFlags to be 0.
-            let isV2 = parentKey != nil
-            let dataLength: UInt32 = isV2 ? 52 : UInt32(SMB2_CREATE_REQUEST_LEASE_SIZE)
-            return [
-                .init(value: 0 as UInt32), // chain offset
-                .init(value: 16 as UInt16), // name offset
-                .init(value: 4 as UInt16), // name length
-                .init(value: 0 as UInt16), // reserved
-                .init(value: UInt16(Self.headerLength)), // data offset
-                .init(value: dataLength),
-                .init(Self.name),
-                .init(value: 0 as UInt32), // reserved
-                .init(value: key),
-                .init(value: state.rawValue),
-                .init(value: isV2 ? 0x0000_0004 : 0 as UInt32), // LeaseFlags
-                .init(value: 0 as UInt64), // LeaseDuration
-            ] + (isV2 ? [
-                .init(value: parentKey ?? .zero),
-                .init(value: 4 as UInt16), // Epoch
-                .init(value: 0 as UInt16), // Reserved
-            ] : [])
-        }
-
-        init(state: LeaseState, key: UUID, parentKey: UUID? = nil) {
-            self.state = state
-            self.key = key
-            self.parentKey = parentKey
-        }
-    }
-
     struct InfoType: RawRepresentable, Sendable {
         var rawValue: UInt8
         
@@ -1024,8 +906,4 @@ extension smb2_stat_64 {
         dic[.contentAccessDateKey] = Date(smb2Seconds: smb2_atime, nanoseconds: smb2_atime_nsec)
         dic[.creationDateKey] = Date(smb2Seconds: smb2_btime, nanoseconds: smb2_btime_nsec)
     }
-}
-
-extension UUID {
-    static let zero = UUID(uuid: uuid_t(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0))
 }
