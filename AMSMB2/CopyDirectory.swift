@@ -246,7 +246,15 @@ extension SMB2CopyDirectory {
         let key = try serverSide ? source.requestResumeKey() : nil
         let target = try SMB2FileHandle(forCreatingIfNotExistsAtPath: destination, on: client)
         return try target.withAcknowledgedClose {
-            let preferredSize = serverSide ? min(SMB2FileHandle.optimizedWriteSize(on: client), 1 << 20) : source.optimizedReadSize
+            let preferredSize: Int
+            if !serverSide {
+                preferredSize = source.optimizedReadSize
+            } else if progress != nil {
+                preferredSize = min(SMB2FileHandle.optimizedWriteSize(on: client), 1 << 20)
+            } else {
+                // COPYCHUNK sends ranges, so the negotiated WRITE payload limit does not apply.
+                preferredSize = 1 << 20
+            }
             var serverLimit: UInt32?
             var chunks: [smb2_srv_copychunk] = []
             var range = SMBTransferRange(end: size)

@@ -33,23 +33,24 @@ final class SMB2FileStatTests: XCTestCase {
     }
 
     func testBatchedCopyUsesTheSameOffsetAfterARejectedLimit() throws {
-        try withCopyPeer(size: 65_537, serve: { peer in
-            try peer.copyChunks(offset: 0, lengths: [65_536, 1], status: UInt32(SMB2_STATUS_INVALID_PARAMETER),
-                                reply: [1, 65_536, 65_536])
-            try peer.copyChunks(offset: 0, lengths: [65_536], reply: [1, 0, 65_536])
-            try peer.copyChunks(offset: 65_536, lengths: [1], reply: [1, 0, 1])
+        try withCopyPeer(size: 1_048_577, serve: { peer in
+            try peer.copyChunks(offset: 0, lengths: [1_048_576, 1], status: UInt32(SMB2_STATUS_INVALID_PARAMETER),
+                                reply: [1, 524_288, 524_288])
+            try peer.copyChunks(offset: 0, lengths: [524_288], reply: [1, 0, 524_288])
+            try peer.copyChunks(offset: 524_288, lengths: [524_288], reply: [1, 0, 524_288])
+            try peer.copyChunks(offset: 1_048_576, lengths: [1], reply: [1, 0, 1])
         })
     }
 
     func testBatchedCopyDoesNotRetryAPartialSuccess() throws {
-        try withCopyPeer(size: 65_537, serve: { peer in
-            try peer.copyChunks(offset: 0, lengths: [65_536, 1], reply: [1, 0, 65_536])
+        try withCopyPeer(size: 1_048_577, serve: { peer in
+            try peer.copyChunks(offset: 0, lengths: [1_048_576, 1], reply: [1, 0, 1_048_576])
         }, expectedError: .EIO)
     }
 
     func testBatchedCopyDoesNotTreatOtherErrorsAsLimits() throws {
-        try withCopyPeer(size: 65_537, serve: { peer in
-            try peer.copyChunks(offset: 0, lengths: [65_536, 1], status: UInt32(SMB2_STATUS_ACCESS_DENIED),
+        try withCopyPeer(size: 1_048_577, serve: { peer in
+            try peer.copyChunks(offset: 0, lengths: [1_048_576, 1], status: UInt32(SMB2_STATUS_ACCESS_DENIED),
                                 reply: [1, 65_536, 65_536])
         }, expectedError: .EACCES)
     }
