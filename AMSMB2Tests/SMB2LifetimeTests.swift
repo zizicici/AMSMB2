@@ -174,6 +174,25 @@ final class SMB2LifetimeTests: XCTestCase {
         }
     }
 
+    func testUploadProducerCanUseTheOnlyCallbackWorker() async throws {
+        let (client, peer) = try makeClient()
+        defer { client.destroyContext(); _ = close(peer) }
+        let worker = DispatchQueue(label: "test.sole-callback-worker")
+        let session = SMBSession(client: client, share: "test", encrypted: false, queue: worker)
+        let source = AsyncThrowingStream<Data, any Error>(unfolding: {
+            await withCheckedContinuation { continuation in
+                worker.async { continuation.resume() }
+            }
+            throw POSIXError(.EINTR)
+        })
+        let finished = expectation(description: "Producer can finish before creating a remote file")
+        session.write(stream: source, toPath: "unused", progress: nil) { error in
+            XCTAssertEqual((error as? POSIXError)?.code, .EINTR)
+            finished.fulfill()
+        }
+        await fulfillment(of: [finished], timeout: 3)
+    }
+
     func testConnectionLossWakesOnlyUploadsOnTheLostTransport() async throws {
         let generation = SMB2Client.Cancellation()
         let (lost, peer) = try makeClient(cancellation: generation)

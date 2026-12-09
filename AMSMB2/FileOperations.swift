@@ -888,18 +888,19 @@ public class SMB2FileOperations: NSObject, @unchecked Sendable {
         progress: WriteProgressHandler, completionHandler: SimpleCompletionHandler
     ) {
         let progress = SMBTaskOperation.queuedInput(progress)
-        with(completionHandler: completionHandler) { client in
-            try client.cancellation.withUpload(on: client, id: ObjectIdentifier(input),
-                                               onClose: { input.close(error: $0) }) {
-                let length = SMBFileTransfer.uploadChunkSize(chunkSize, client: client)
-                input.open(batchSize: length)
-                defer { input.close() }
-                var first = try input.next(upTo: length)
-                try SMBFileTransfer.withUploadFile(SMB2FileHandle(forCreatingIfNotExistsAtPath: path, on: client)) { file in
-                    _ = try SMBFileTransfer.writeChunks(to: file, chunk: &first, progress: progress()) { _ in
-                        try input.next(upTo: length)
+        startOperation(onNativeOwner: true, completionHandler: Self.simpleResult(completionHandler)) { [q] client, finish in
+            let length = SMBFileTransfer.uploadChunkSize(chunkSize, client: client)
+            Task {
+                do {
+                    try await client.cancellation.withUpload(on: client, id: ObjectIdentifier(input),
+                                                             onClose: { input.close(error: $0) }) {
+                        input.open(batchSize: length)
+                        defer { input.close() }
+                        try await SMBFileTransfer.writeStream(input, to: path, on: client, chunkSize: length,
+                                                              progress: progress, queue: q)
                     }
-                }
+                    finish(.success(()))
+                } catch { finish(.failure(error)) }
             }
         }
     }

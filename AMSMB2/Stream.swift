@@ -118,6 +118,7 @@ final class SMBUploadSource<Seq>: @unchecked Sendable where Seq: AsyncSequence, 
     // All guarded by `condition`.
     private var buffer = SMB2UploadBuffer()
     private var producerResult: Result<Void, any Error>?
+    private var waitingReader: CheckedContinuation<Void, Never>?
     private var status: Stream.Status = .notOpen
     private var theError: (any Error)?
 
@@ -169,7 +170,7 @@ final class SMBUploadSource<Seq>: @unchecked Sendable where Seq: AsyncSequence, 
         producerResult = nil
         makeIterator = nil
         producer = nil
-        condition.broadcast()
+        wakeReaders()
         condition.unlock()
         guard !drained else {
             withExtendedLifetime(discarded) {}
@@ -224,6 +225,29 @@ final class SMBUploadSource<Seq>: @unchecked Sendable where Seq: AsyncSequence, 
         }
     }
 
+    /// The stream uploader has a single consumer. Suspend it until the same
+    /// condition used by the synchronous InputStream adapter becomes ready.
+    func nextBatch(upTo limit: Int) async throws -> Data {
+        await withCheckedContinuation { (reader: CheckedContinuation<Void, Never>) in
+            condition.lock()
+            if buffer.acknowledgeRead() { spaceAvailable.continuation.yield(()) }
+            if status == .open, buffer.count == 0, producerResult == nil {
+                waitingReader = reader
+                condition.unlock()
+            } else {
+                condition.unlock()
+                reader.resume()
+            }
+        }
+        return try next(upTo: limit)
+    }
+
+    // Called with the condition locked on new data, producer completion, and close.
+    private func wakeReaders() {
+        condition.broadcast()
+        waitingReader.take()?.resume()
+    }
+
     var hasBytesAvailable: Bool {
         condition.lock()
         defer { condition.unlock() }
@@ -256,7 +280,7 @@ final class SMBUploadSource<Seq>: @unchecked Sendable where Seq: AsyncSequence, 
         }
         let wasEmpty = buffer.count == 0
         buffer.append(chunk)
-        if wasEmpty && !chunk.isEmpty { condition.broadcast() }
+        if wasEmpty && !chunk.isEmpty { wakeReaders() }
         let room = buffer.hasSpace(for: nil)
         condition.unlock()
         withExtendedLifetime(chunk) {}
@@ -268,7 +292,7 @@ final class SMBUploadSource<Seq>: @unchecked Sendable where Seq: AsyncSequence, 
         defer { condition.unlock() }
         guard status == .open else { return }
         producerResult = result
-        condition.broadcast()
+        wakeReaders()
     }
 
     private func prefetchData(_ makeIterator: @escaping @Sendable () -> Seq.AsyncIterator,

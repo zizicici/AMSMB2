@@ -119,6 +119,43 @@ enum SMBFileTransfer {
         }
     }
 
+    // The writer holds the borrowed data across each awaited WRITE and releases it off the
+    // native queue. A caller-supplied Data deallocator may itself perform SMB operations.
+    private final class UploadBatch: @unchecked Sendable {
+        var data: Data
+        init(_ data: Data) { self.data = data }
+    }
+
+    static func writeStream<S>(_ input: SMBUploadSource<S>, to path: String, on client: SMB2Client, chunkSize: Int,
+                               progress: () throws -> WriteProgressHandler, queue: DispatchQueue) async throws {
+        let batch = try await UploadBatch(input.nextBatch(upTo: chunkSize))
+        defer { batch.data = Data() }
+        let file = try await client.performNative { try SMB2FileHandle(forCreatingIfNotExistsAtPath: path, on: client) }
+        do {
+            let report = try progress()
+            var written: UInt64 = 0
+            while !batch.data.isEmpty {
+                let count = try await client.performNative { [written] in
+                    try file.write(toAbsoluteOffset: written, data: batch.data)
+                }
+                written += UInt64(count)
+                if let report {
+                    let offset = Int64(written)
+                    let more = await withCheckedContinuation { continuation in
+                        queue.async { continuation.resume(returning: report(offset)) }
+                    }
+                    if !more { break }
+                }
+                batch.data = Data()
+                batch.data = try await input.nextBatch(upTo: chunkSize)
+            }
+        } catch {
+            try? await client.performNative { try file.close() }
+            throw error
+        }
+        try await client.performNative { try file.withAcknowledgedClose { try file.fsync() } }
+    }
+
     static func writeChunks(
         to file: SMB2FileHandle, from offset: UInt64 = 0, chunk: inout Data,
         progress: WriteProgressHandler, next: (UInt64) throws -> Data

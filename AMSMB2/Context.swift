@@ -106,7 +106,7 @@ final class SMB2Client: @unchecked Sendable {
         }
 
         func withUpload(on client: SMB2Client, id: ObjectIdentifier, onClose: @escaping @Sendable (any Error) -> Void,
-                        perform: () throws -> Void) throws {
+                        perform: () async throws -> Void) async throws {
             let transport = ObjectIdentifier(client)
             try lock.withLock {
                 guard !retired else { throw POSIXError(.ECANCELED) }
@@ -114,7 +114,7 @@ final class SMB2Client: @unchecked Sendable {
                 transports[transport]?.uploads?[id] = onClose
             }
             defer { _ = lock.withLock { transports[transport]?.uploads?.removeValue(forKey: id) } }
-            try perform()
+            try await perform()
         }
     }
 
@@ -192,6 +192,15 @@ final class SMB2Client: @unchecked Sendable {
 
     func enqueueNative(_ operation: @escaping @Sendable () -> Void) {
         owner.async(execute: operation)
+    }
+
+    func performNative<T: Sendable>(_ operation: @escaping @Sendable () throws -> T) async throws -> T {
+        let task = SMBTaskOperation.current
+        return try await withCheckedThrowingContinuation { continuation in
+            enqueueNative {
+                continuation.resume(with: Result { try SMBTaskOperation.$current.withValue(task, operation: operation) })
+            }
+        }
     }
 }
 
