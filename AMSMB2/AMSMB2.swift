@@ -1139,7 +1139,7 @@ public class SMB2Manager: NSObject, NSSecureCoding, Codable, NSCopying, CustomRe
         data: DataType, toPath path: String, progress: WriteProgressHandler,
         completionHandler: SimpleCompletionHandler
     ) {
-        let data = Data(data)
+        let data = (data as? Data) ?? Data(data)
         with(completionHandler: completionHandler) { client in
             try self.write(
                 client: client, from: InputStream(data: data), toPath: path,
@@ -1165,7 +1165,6 @@ public class SMB2Manager: NSObject, NSSecureCoding, Codable, NSCopying, CustomRe
     open func write<DataType: DataProtocol>(
         data: DataType, toPath path: String, progress: WriteProgressHandler
     ) async throws {
-        let data = Data(data)
         try await withCheckedThrowingContinuation { continuation in
             write(
                 data: data, toPath: path, progress: progress,
@@ -1206,7 +1205,7 @@ public class SMB2Manager: NSObject, NSSecureCoding, Codable, NSCopying, CustomRe
             }
             return
         }
-        let data = Data(data)
+        let data = (data as? Data) ?? Data(data)
         with(completionHandler: completionHandler) { client in
             try self.write(
                 client: client, from: InputStream(data: data), toPath: path,
@@ -1236,7 +1235,6 @@ public class SMB2Manager: NSObject, NSSecureCoding, Codable, NSCopying, CustomRe
     open func append<DataType: DataProtocol>(
         data: DataType, toPath path: String, offset: Int64, progress: WriteProgressHandler
     ) async throws {
-        let data = Data(data)
         try await withCheckedThrowingContinuation { continuation in
             append(
                 data: data, toPath: path, offset: offset, progress: progress,
