@@ -738,14 +738,16 @@ extension smb2_stat_64 {
         resourceType == .directory
     }
 
-    func populateResourceValue(_ dic: inout [URLResourceKey: any Sendable]) {
-        dic.reserveCapacity(11 + dic.count)
-        dic[.fileSizeKey] = NSNumber(value: smb2_size)
+    func resourceValues(name: String, path: String) -> [URLResourceKey: any Sendable] {
+        var dic: [URLResourceKey: any Sendable] = [
+            .nameKey: name, .pathKey: path,
+            .fileSizeKey: NSNumber(value: smb2_size),
+            .fileResourceTypeKey: resourceType.urlResourceType,
+            .isDirectoryKey: NSNumber(value: resourceType == .directory),
+            .isRegularFileKey: NSNumber(value: resourceType == .file),
+            .isSymbolicLinkKey: NSNumber(value: resourceType == .link),
+        ]
         if smb2_ino != 0 { dic[.documentIdentifierKey] = NSNumber(value: smb2_ino) }
-        dic[.fileResourceTypeKey] = resourceType.urlResourceType
-        dic[.isDirectoryKey] = NSNumber(value: resourceType == .directory)
-        dic[.isRegularFileKey] = NSNumber(value: resourceType == .file)
-        dic[.isSymbolicLinkKey] = NSNumber(value: resourceType == .link)
         // Report the DOS flags setAttributes can change, so a round trip
         // through this API is observable (absent = flag not set).
         if smb2_attributes & UInt32(SMB2_FILE_ATTRIBUTE_READONLY) != 0 {
@@ -762,5 +764,6 @@ extension smb2_stat_64 {
         dic[.attributeModificationDateKey] = Date(smb2StatSeconds: smb2_ctime, nanoseconds: smb2_ctime_nsec)
         dic[.contentAccessDateKey] = Date(smb2StatSeconds: smb2_atime, nanoseconds: smb2_atime_nsec)
         dic[.creationDateKey] = Date(smb2StatSeconds: smb2_btime, nanoseconds: smb2_btime_nsec)
+        return dic
     }
 }

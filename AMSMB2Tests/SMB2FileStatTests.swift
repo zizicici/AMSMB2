@@ -98,13 +98,12 @@ final class SMB2FileStatTests: XCTestCase {
 
     func testDirectoryMetadataOmitsUnknownFileIdentifiersAndLinkCounts() {
         var stat = smb2_stat_64()
-        var values: [URLResourceKey: any Sendable] = [:]
-        stat.populateResourceValue(&values)
+        let values = stat.resourceValues(name: "item", path: "item")
         XCTAssertNil(values[.documentIdentifierKey])
         XCTAssertNil(values[.linkCountKey])
         stat.smb2_ino = 42
-        stat.populateResourceValue(&values)
-        XCTAssertEqual(values[.documentIdentifierKey] as? NSNumber, 42)
+        let identified = stat.resourceValues(name: "item", path: "item")
+        XCTAssertEqual(identified[.documentIdentifierKey] as? NSNumber, 42)
     }
 
     func testRemovalIdentityDetectsAChangedBirthTimeWithAReusedOrMissingFileNumber() {
@@ -173,8 +172,7 @@ final class SMB2FileStatTests: XCTestCase {
             XCTAssertEqual(stat.smb2_nlink, 3)
             XCTAssertEqual(stat.smb2_ino, 42)
 
-            var values: [URLResourceKey: any Sendable] = [:]
-            stat.populateResourceValue(&values)
+            let values = stat.resourceValues(name: "item", path: "item")
             let expected: [(URLResourceKey, TimeInterval)] = [
                 (.contentAccessDateKey, -0.875),
                 (.contentModificationDateKey, -315_619_199.75),
@@ -213,8 +211,7 @@ final class SMB2FileStatTests: XCTestCase {
                 let stat = try file.fstat()
                 XCTAssertEqual(stat.smb2_type, type, "Reparse tag: \(String(tag, radix: 16))")
                 XCTAssertEqual(stat.smb2_reparse_tag, tag)
-                var values: [URLResourceKey: any Sendable] = [:]
-                stat.populateResourceValue(&values)
+                let values = stat.resourceValues(name: "item", path: "item")
                 XCTAssertEqual(values.fileResourceType, resourceType)
             }
         }

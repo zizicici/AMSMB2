@@ -141,15 +141,14 @@ extension SMB2TimestampTests {
         st.smb2_atime = st.smb2_btime
         st.smb2_ctime = st.smb2_btime
         st.smb2_mtime = st.smb2_btime
-        var values: [URLResourceKey: any Sendable] = [:]
-        st.populateResourceValue(&values)
+        let values = st.resourceValues(name: "item", path: "item")
         for key: URLResourceKey in [.creationDateKey, .contentAccessDateKey, .attributeModificationDateKey,
                                     .contentModificationDateKey] {
             XCTAssertNil(values[key])
         }
         st.smb2_mtime = 0
-        st.populateResourceValue(&values)
-        let epoch = try XCTUnwrap(values.contentModificationDate)
+        let restored = st.resourceValues(name: "item", path: "item")
+        let epoch = try XCTUnwrap(restored.contentModificationDate)
         XCTAssertEqual(epoch, Date(timeIntervalSince1970: 0))
         XCTAssertEqual(try SMB2Timestamp(epoch).fileTime, 116_444_736_000_000_000)
     }
@@ -162,8 +161,7 @@ extension SMB2TimestampTests {
         st.smb2_atime = 978_307_200 // 2001-01-01
         st.smb2_atime_nsec = 500
 
-        var values: [URLResourceKey: any Sendable] = [:]
-        st.populateResourceValue(&values)
+        let values = st.resourceValues(name: "item", path: "item")
         XCTAssertEqual(try XCTUnwrap(values[.creationDateKey] as? Date).timeIntervalSince1970, -2_208_988_800)
         XCTAssertEqual(try XCTUnwrap(values[.contentModificationDateKey] as? Date).timeIntervalSince1970,
                        2_208_988_800.125)
@@ -180,8 +178,7 @@ extension SMB2TimestampTests {
         st.smb2_atime = st.smb2_mtime
         st.smb2_ctime = st.smb2_mtime
 
-        var dic: [URLResourceKey: any Sendable] = [:]
-        st.populateResourceValue(&dic)
+        let dic = st.resourceValues(name: "item", path: "item")
 
         let mtime = dic[.contentModificationDateKey] as? Date
         XCTAssertEqual(mtime?.timeIntervalSince1970 ?? 0, -315_619_200, accuracy: 1)

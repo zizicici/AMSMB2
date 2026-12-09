@@ -108,11 +108,7 @@ public class SMB2FileOperations: NSObject, @unchecked Sendable {
     ) {
         with(completionHandler: completionHandler) { client in
             try SMB2Directory.map(client: client, path: path, recursive: recursive) { relativePath, entry in
-                var result: [URLResourceKey: any Sendable] = [
-                    .nameKey: entry.name, .pathKey: path.appendingPath(relativePath, isDirectory: entry.st.isDirectory),
-                ]
-                entry.st.populateResourceValue(&result)
-                return result
+                entry.st.resourceValues(name: entry.name, path: path.appendingPath(relativePath, isDirectory: entry.st.isDirectory))
             }
         }
     }
@@ -192,13 +188,11 @@ public class SMB2FileOperations: NSObject, @unchecked Sendable {
     ) {
         with(onNativeOwner: true, completionHandler: completionHandler) { client in
             let stat = try client.statWithLinkFallback(path)
-            // FileAllInformation reports a link count. Directory enumeration has no such field.
-            var result: [URLResourceKey: any Sendable] = [.linkCountKey: NSNumber(value: stat.smb2_nlink)]
             let fullPath = path.trimmedPath
             let (_, fileName) = fullPath.pathComponents
-            result[.nameKey] = fileName
-            result[.pathKey] = stat.isDirectory ? fullPath + "/" : fullPath
-            stat.populateResourceValue(&result)
+            var result = stat.resourceValues(name: fileName, path: stat.isDirectory ? fullPath + "/" : fullPath)
+            // FileAllInformation reports a link count. Directory enumeration has no such field.
+            result[.linkCountKey] = NSNumber(value: stat.smb2_nlink)
             return result
         }
     }
