@@ -216,6 +216,8 @@ final class SMB2FileHandle: @unchecked Sendable {
     }
 
     func deleteAndClose() throws {
+        // A failed disposition still leaves an open handle to release.
+        defer { try? close() }
         try client.async_await_pdu { context, callback in
             var request = smb2_set_info_request()
             request.file_id = smb2_get_file_id(try self.handle.unwrap()).pointee

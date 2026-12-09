@@ -10,6 +10,7 @@
 import XCTest
 
 import Atomics
+import SMB2
 #if canImport(Darwin)
 @preconcurrency import Darwin
 #else
@@ -664,6 +665,43 @@ class SMB2ManagerTests: XCTestCase, @unchecked Sendable {
         try await peer.createDirectory(atPath: directory)
         XCTAssertThrowsError(try plan.remove()) { XCTAssertEqual(($0 as NSError).code, Int(ESTALE)) }
         _ = try await peer.contentsOfDirectory(atPath: directory)
+    }
+
+    func testRecursiveRemovalPreservesHardLinkOutsideTheTree() async throws {
+        let smb = try XCTUnwrap(SMB2Manager(url: server, credential: credential))
+        try await smb.connectShare(name: share, encrypted: encrypted)
+        let client = try XCTUnwrap(smb.client)
+        let root = folderName(postfix: UUID().uuidString)
+        let tree = root + "/tree"
+        let outside = root + "/keep"
+        let payload = Data("keep this data".utf8)
+        try await smb.createDirectory(atPath: root)
+        addTeardownBlock { try? await smb.removeItem(atPath: root) }
+        try await smb.createDirectory(atPath: tree)
+        try await smb.write(data: payload, toPath: outside, progress: nil)
+        for name in ["first", "second"] {
+            do {
+                try client.async_await { context, callback in
+                    smb2_link_async(context, outside, tree + "/" + name, SMB2Client.generic_handler, callback)
+                }
+            } catch let error as POSIXError where [ENOTSUP, EOPNOTSUPP].contains(error.code.rawValue) {
+                throw XCTSkip("This share does not support hard links.")
+            }
+        }
+        try await smb.setAttributes(attributes: [.creationDateKey: Date(timeIntervalSince1970: 1_700_000_000)],
+                                    ofItemAtPath: outside)
+        let children = try SMB2Directory.read(tree, on: client).filter { $0.name != "." && $0.name != ".." }
+        XCTAssertEqual(Set(children.map(\.name)), ["first", "second"])
+        // Whole-second birth times force removal to pin the inode across both names.
+        try XCTSkipUnless(children.allSatisfy { $0.st.smb2_ino != 0 && $0.st.smb2_btime_nsec == 0 },
+                          "This share did not return file numbers with whole-second creation times.")
+        let originalID = try client.stat(outside).smb2_ino
+        XCTAssertEqual(Set(children.map { $0.st.smb2_ino }), [originalID])
+        try await smb.removeItem(atPath: tree)
+        let remaining = try await smb.contentsOfDirectory(atPath: root)
+        XCTAssertEqual(remaining.compactMap(\.name), ["keep"])
+        let data = try await smb.contents(atPath: outside, progress: nil)
+        XCTAssertEqual(data, payload)
     }
 
     func testRecursiveRemovalPreservesDirectoryLinkTargets() async throws {

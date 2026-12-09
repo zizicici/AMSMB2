@@ -54,19 +54,18 @@ final class SMB2RemovalPlan {
     }
 
     private struct Item {
-        private enum Hold {
-            case original(Pin)
-            case metadata(Pin)
+        enum Target {
+            case original(Pin, type: smb2_stat_64.ResourceType)
+            case reopen(Identity, anchor: Pin?)
         }
 
         let name: String
-        let identity: Identity
-        var type: smb2_stat_64.ResourceType { identity.type }
-        private let hold: Hold?
-
-        var originalHandle: SMB2FileHandle? {
-            if case let .original(pin) = hold { return pin.handle }
-            return nil
+        let target: Target
+        var type: smb2_stat_64.ResourceType {
+            switch target {
+            case let .original(_, type): type
+            case let .reopen(identity, _): identity.type
+            }
         }
 
         init(root path: String, on client: SMB2Client) throws {
@@ -95,8 +94,7 @@ final class SMB2RemovalPlan {
                 throw POSIXError(.notSupported, description: nil)
             }
             name = path
-            identity = Identity(stat)
-            hold = .original(owner)
+            target = .original(owner, type: stat.resourceType)
         }
 
         init(_ name: String, parent: String, stat: smb2_stat_64, on client: SMB2Client) throws {
@@ -106,30 +104,30 @@ final class SMB2RemovalPlan {
             self.name = name
             let listed = Identity(stat)
             if listed.canReopen {
-                identity = listed
-                hold = nil
+                target = .reopen(listed, anchor: nil)
+                return
+            }
+
+            let path = parent.appendingPath(name)
+            let owner = try listed.inode == 0
+                ? Pin(Self.open(path, type: listed.type, deleting: true, pinName: true, on: client))
+                : Pin(metadataAt: path, on: client)
+            let current = try owner.handle.fstat()
+            try listed.verify(current)
+            let identity = Identity(current)
+            if identity.canReopen {
+                target = .reopen(identity, anchor: nil)
+            } else if identity.inode == 0 {
+                target = .original(owner, type: identity.type)
+            } else if listed.inode == 0 {
+                // fstat supplied an inode. A metadata handle keeps it occupied
+                // without preventing DELETE opens through another hard link.
+                let anchor = try Pin(metadataAt: path, on: client)
+                try identity.verify(anchor.handle.fstat())
+                try owner.handle.close()
+                target = .reopen(identity, anchor: anchor)
             } else {
-                let path = parent.appendingPath(name)
-                let owner = try listed.inode == 0
-                    ? Pin(Self.open(path, type: listed.type, deleting: true, pinName: true, on: client))
-                    : Pin(metadataAt: path, on: client)
-                let current = try owner.handle.fstat()
-                try listed.verify(current)
-                identity = Identity(current)
-                if identity.canReopen {
-                    hold = nil
-                } else if identity.inode == 0 {
-                    hold = .original(owner)
-                } else if listed.inode == 0 {
-                    // fstat supplied an inode. A metadata handle keeps it occupied
-                    // without preventing DELETE opens through another hard link.
-                    let anchor = try Pin(metadataAt: path, on: client)
-                    try identity.verify(anchor.handle.fstat())
-                    try owner.handle.close()
-                    hold = .metadata(anchor)
-                } else {
-                    hold = .metadata(owner)
-                }
+                target = .reopen(identity, anchor: owner)
             }
         }
 
@@ -152,15 +150,19 @@ final class SMB2RemovalPlan {
         }
 
         func open(at path: String, on client: SMB2Client, deleting: Bool) throws -> SMB2FileHandle {
-            if let originalHandle { return originalHandle }
-            let file = try Self.open(path, type: type, deleting: deleting, pinName: false, on: client)
-            do {
-                try identity.verify(file.fstat())
-                if deleting, case let .metadata(anchor) = hold { try anchor.handle.close() }
-                return file
-            } catch {
-                try? file.close()
-                throw error
+            switch target {
+            case let .original(owner, _):
+                return owner.handle
+            case let .reopen(identity, anchor):
+                let file = try Self.open(path, type: identity.type, deleting: deleting, pinName: false, on: client)
+                do {
+                    try identity.verify(file.fstat())
+                    if deleting { try anchor?.handle.close() }
+                    return file
+                } catch {
+                    try? file.close()
+                    throw error
+                }
             }
         }
     }
@@ -195,7 +197,11 @@ final class SMB2RemovalPlan {
                 let path = ancestors.last?.path.appendingPath(item.name) ?? item.name
                 try SMB2Directory.checkRecursiveListingBudget(entries: count, pathUTF16Count: path.utf16.count)
                 let directory = try item.open(at: path, on: client, deleting: false)
-                ancestors.append((path, item.originalHandle == nil ? directory : nil))
+                // The plan keeps original handles through both passes.
+                switch item.target {
+                case .original: ancestors.append((path, nil))
+                case .reopen: ancestors.append((path, directory))
+                }
                 pending.append(.leave)
                 let children = try SMB2Directory.read(directory, on: client, maxEntries: SMB2Directory.recursiveListingMaxEntries - count)
                 for child in children.reversed() where child.name != "." && child.name != ".." {
@@ -223,13 +229,10 @@ final class SMB2RemovalPlan {
                 if item.type == .directory {
                     ancestors.append((path, file))
                 } else {
-                    defer { try? file.close() }
                     try file.deleteAndClose()
                 }
             case .leave:
-                let directory = ancestors.removeLast().handle
-                defer { try? directory.close() }
-                try directory.deleteAndClose()
+                try ancestors.removeLast().handle.deleteAndClose()
             }
         }
     }
