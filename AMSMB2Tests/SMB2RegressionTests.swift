@@ -514,6 +514,57 @@ final class SMB2RegressionTests: XCTestCase {
         XCTAssertThrowsError(try client.echo())
     }
 
+    func testDeletedTreeOrUnusableSessionRetiresTheClient() throws {
+        // CREATE returns raw NTSTATUS. READ returns a translated errno; FILE_CLOSED
+        // and NETWORK_NAME_DELETED map to the same errno but have different scopes.
+        for (status, read, lostSession) in [(SMB2_STATUS_NETWORK_NAME_DELETED, false, true),
+                                            (SMB2_STATUS_USER_SESSION_DELETED, true, true),
+                                            (0xC000_035C, false, true), // STATUS_NETWORK_SESSION_EXPIRED
+                                            (0xC000_035C, true, true),
+                                            (SMB2_STATUS_FILE_CLOSED, true, false)] {
+            let (client, peer) = try makeClient()
+            let finished = expectation(description: "Peer sent the error reply")
+            defer {
+                wait(for: [finished], timeout: 5)
+                client.destroyContext()
+                _ = close(peer)
+            }
+            DispatchQueue.global().async {
+                defer { finished.fulfill() }
+                do {
+                    let request = try receivePacket(peer)
+                    var reply = response(for: request) + Data([9, 0, 0, 0, 0, 0, 0, 0, 0])
+                    reply.put(status, at: 8)
+                    var size = UInt32(reply.count).bigEndian
+                    try sendAll(peer, withUnsafeBytes(of: &size) { Data($0) } + reply)
+                    // Keep the peer open so the SMB status alone determines liveness.
+                } catch { XCTFail("Error peer: \(error)") }
+            }
+            XCTAssertThrowsError(try {
+                if read {
+                    let file = try SMB2FileHandle(fileDescriptor: UUID().uuid, on: client)
+                    _ = try file.read(length: 1)
+                } else {
+                    _ = try SMB2FileHandle(forReadingAtPath: "file", on: client)
+                }
+            }()) { error in
+                XCTAssertEqual((error as? POSIXError)?.code.rawValue, nterror_to_errno(status))
+            }
+            XCTAssertEqual(client.isActive, !lostSession)
+        }
+    }
+
+    func testAnErrnoWithoutFreshTreeLossKeepsTheClient() throws {
+        let (client, peer) = try makeClient()
+        defer { client.destroyContext(); _ = close(peer) }
+        try client.withThreadSafeContext { $0.pointee.nterror = Int32(bitPattern: SMB2_STATUS_NETWORK_NAME_DELETED) }
+        XCTAssertThrowsError(try client.async_await { context, callback in
+            SMB2Client.generic_handler(context, -ENETRESET, nil, callback)
+            return 0
+        })
+        XCTAssertTrue(client.isActive)
+    }
+
     // MARK: changeNotify semantics: bounded by the PDU timeout, connection torn down
 
     func test_changeNotifyCappedByTimeout() throws {

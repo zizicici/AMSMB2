@@ -71,8 +71,7 @@ extension SMB2Client {
     // failed mandatory query's NT status immediately before calling us.
     func awaitMetadata(_ submit: (UnsafeMutablePointer<smb2_context>, smb2_command_cb, UnsafeMutableRawPointer?) throws -> Int32) throws {
         _ = try async_await { context, pointer in
-            context.pointee.nterror = 0
-            return try submit(context, { smb, status, data, callback in
+            try submit(context, { smb, status, data, callback in
                 let eof = status == 0 && UInt32(bitPattern: smb2_get_nterror(smb)) == SMB2_STATUS_END_OF_FILE
                 SMB2Client.generic_handler(smb, eof ? -Int32(POSIXErrorCode.EIO.rawValue) : status, data, callback)
             }, pointer)

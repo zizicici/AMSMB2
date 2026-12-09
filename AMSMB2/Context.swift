@@ -244,18 +244,24 @@ extension SMB2Client {
 
 extension SMB2Client {
     private final class Reply {
-        var status: (code: Int32, description: String?)?
+        var status: (code: Int32, description: String?, lostSession: Bool)?
         var dataHandler: ((UnsafeMutablePointer<smb2_context>, UnsafeMutableRawPointer?) -> Void)?
 
         func finish(context: UnsafeMutablePointer<smb2_context>?, status: Int32, commandData: UnsafeMutableRawPointer?) {
             // The same service call can deliver a reply, then replace the
             // context's diagnostic while handling a socket hangup.
-            let description: String? = if status < 0, let context {
-                smb2_get_error(context).map(String.init(cString:))
-            } else { nil }
-            self.status = (status, description)
+            let reported = NTStatus(rawValue: status)
+            var lostSession = reported.lostSession
+            var description: String?
+            if status < 0, let context {
+                description = smb2_get_error(context).map(String.init(cString:))
+                // The high-level API translates many unrelated failures to the same errno.
+                let native = NTStatus(rawValue: smb2_get_nterror(context))
+                if native.lostSession, status == -native.errno.rawValue { lostSession = true }
+            }
+            self.status = (status, description, lostSession)
             defer { dataHandler = nil }
-            guard !NTStatus(rawValue: status).deliversErrorReply else {
+            guard !reported.deliversErrorReply else {
                 // Failed commands deliver a small smb2_error_reply where the caller expects
                 // its own reply struct; decoding it would read out of bounds. The payload
                 // is freed by smb2_free_pdu(). Typed APIs handle any separately owned output.
@@ -432,6 +438,8 @@ extension SMB2Client {
             reply.dataHandler = { context, data in decoded = Result { try decode(context, data) } }
             defer { withExtendedLifetime(reply) {} }
             try SMBTaskOperation.current?.submitting()
+            // Only a diagnostic recorded by this exchange can retire its connection.
+            context.pointee.nterror = 0
             let submission = try submit(context, Unmanaged.passUnretained(reply).toOpaque())
             try POSIXError.throwIfError(submission, description: errorString)
             do {
@@ -442,6 +450,8 @@ extension SMB2Client {
                 throw error
             }
             let status = try reply.status.unwrap()
+            // Transport-level ECHO can still succeed after the server drops this tree.
+            if status.lostSession { destroyContext() }
             try validate(status.code, status.description)
             return try (status.code, decoded.unwrap().get())
         }
@@ -635,6 +645,14 @@ struct NTStatus: LocalizedError, Hashable, CustomStringConvertible, Sendable {
     
     var severity: Severity {
         .init(status: self)
+    }
+
+    // [MS-ERREF] STATUS_NETWORK_SESSION_EXPIRED is absent from the pinned C headers.
+    private static let networkSessionExpired: UInt32 = 0xC000_035C
+
+    var lostSession: Bool {
+        rawValue == SMB2_STATUS_NETWORK_NAME_DELETED || rawValue == SMB2_STATUS_USER_SESSION_DELETED ||
+            rawValue == Self.networkSessionExpired
     }
     
     func throwIfError() throws {
