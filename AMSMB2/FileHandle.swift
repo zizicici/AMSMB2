@@ -372,24 +372,28 @@ final class SMB2FileHandle: @unchecked Sendable {
     func read(toAbsoluteOffset offset: UInt64?, length: Int = 0) throws -> Data {
         let count = length > 0 ? length : optimizedReadSize
         guard let requested = UInt32(exactly: count) else { throw POSIXError(.EINVAL) }
-        var buffer = Data(count: count)
-        let result = try buffer.withUnsafeMutableBytes { bytes in
-            try client.async_await { context, callback -> Int32 in
-                let handle = try self.handle.unwrap()
-                if let offset {
-                    return smb2_pread_async(context, handle, bytes.baseAddress, requested, offset,
-                                            SMB2Client.generic_handler, callback)
-                }
-                return smb2_read_async(context, handle, bytes.baseAddress, requested,
-                                       SMB2Client.generic_handler, callback)
+        // The native read initializes the bytes it reports. It can request much
+        // less than this capacity when the connection is short of credits.
+        var allocation = malloc(count)
+        guard let buffer = allocation else { throw POSIXError(.ENOMEM) }
+        defer { free(allocation) }
+        let result = try client.async_await { context, callback -> Int32 in
+            let handle = try self.handle.unwrap()
+            if let offset {
+                return smb2_pread_async(context, handle, buffer, requested, offset,
+                                        SMB2Client.generic_handler, callback)
             }
+            return smb2_read_async(context, handle, buffer, requested, SMB2Client.generic_handler, callback)
         }
         let received = Int(result)
         guard received > 0 else { return Data() }
-        if received == count { return buffer }
-        guard received < count else { throw POSIXError(.EIO) }
-        // A Foundation Data slice can keep the full negotiated buffer alive.
-        return buffer.withUnsafeBytes { Data(bytes: $0.baseAddress!, count: received) }
+        guard received <= count else { throw POSIXError(.EIO) }
+        if received == count {
+            allocation = nil
+            return Data(bytesNoCopy: buffer, count: received, deallocator: .free)
+        }
+        // Keep only the actual payload when the request is short.
+        return Data(bytes: buffer, count: received)
     }
 
     static func optimizedWriteSize(on client: SMB2Client) -> Int {

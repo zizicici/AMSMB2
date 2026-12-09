@@ -627,7 +627,7 @@ final class SMB2RegressionTests: XCTestCase {
             wait(for: [finished], timeout: 10)
         }
         let file = try SMB2FileHandle(fileDescriptor: UUID().uuid, on: client)
-        XCTAssertThrowsError(try file.write(toAbsoluteOffset: 0, data: Data(repeating: 0x42, count: 64))) { error in
+        XCTAssertThrowsError(try file.read(length: 64)) { error in
             XCTAssertEqual(
                 (error as? POSIXError)?.code,
                 .ENOTCONN,
@@ -751,6 +751,45 @@ final class SMB2RegressionTests: XCTestCase {
         }
         let file = try SMB2FileHandle(fileDescriptor: UUID().uuid, on: client)
         XCTAssertEqual(try file.read(length: 64), Data(repeating: 0x41, count: 16))
+    }
+
+    func test_ReadReturnsInlineFullReadAndEmptyEndOfFile() throws {
+        let (client, peer) = try makeClient()
+        let finished = expectation(description: "Read peer finished")
+        DispatchQueue.global().async {
+            defer { _ = close(peer); finished.fulfill() }
+            do {
+                let request = try receivePacket(peer)
+                XCTAssertEqual(request.number(at: 68, UInt32.self), 3)
+                XCTAssertEqual(request.number(at: 72, UInt64.self), 5)
+                var body = Data(repeating: 0, count: 16)
+                body.put(UInt16(17), at: 0)
+                body[2] = 80
+                body.put(UInt32(3), at: 4)
+                var reply = response(for: request) + body + Data([4, 5, 6])
+                var length = UInt32(reply.count).bigEndian
+                reply = withUnsafeBytes(of: &length) { Data($0) } + reply
+                try sendAll(peer, reply)
+
+                let eofRequest = try receivePacket(peer)
+                body[2] = 0
+                body.put(UInt32(0), at: 4)
+                reply = response(for: eofRequest) + body
+                length = UInt32(reply.count).bigEndian
+                reply = withUnsafeBytes(of: &length) { Data($0) } + reply
+                try sendAll(peer, reply)
+            } catch {
+                XCTFail("Read peer: \(error)")
+            }
+        }
+        defer {
+            client.destroyContext()
+            wait(for: [finished], timeout: 10)
+        }
+        let file = try SMB2FileHandle(fileDescriptor: UUID().uuid, on: client)
+        let bytes = try file.read(toAbsoluteOffset: 5, length: 3)
+        XCTAssertTrue(try file.read(length: 64).isEmpty)
+        XCTAssertEqual(bytes, Data([4, 5, 6]))
     }
 
     // MARK: the credit balance must never be multiplied into a request length
