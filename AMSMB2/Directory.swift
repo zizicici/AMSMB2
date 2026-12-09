@@ -46,10 +46,16 @@ enum SMB2Directory {
     static func read(_ directory: SMB2FileHandle, on client: SMB2Client, maxEntries: Int?,
                      start: TimeInterval = ProcessInfo.processInfo.systemUptime) throws -> [SMB2DirectoryEntry] {
         var entries = [SMB2DirectoryEntry]()
-        while try directory.readDirectoryPage(into: &entries, limit: maxEntries ?? Int.max, firstPage: entries.isEmpty, since: start) {
+        // Recursive callers budget real items. Still bound raw records, including dot entries.
+        let recordLimit = maxEntries.map { min($0, Int.max - 2) + 2 } ?? Int.max
+        while try directory.readDirectoryPage(into: &entries, limit: recordLimit, firstPage: entries.isEmpty, since: start) {
             try client.checkDeadline(since: start)
         }
         try client.checkDeadline(since: start)
+        if let maxEntries, entries.count > maxEntries,
+           entries.lazy.filter({ $0.name != "." && $0.name != ".." }).count > maxEntries {
+            throw POSIXError(.EFBIG)
+        }
         // opendir historically returned the native prepended list in reverse server order.
         entries.reverse()
         return entries

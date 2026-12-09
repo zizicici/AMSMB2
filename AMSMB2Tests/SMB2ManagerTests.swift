@@ -514,7 +514,7 @@ class SMB2ManagerTests: XCTestCase, @unchecked Sendable {
         XCTAssertThrowsError(try SMB2Directory.read(root, on: client, maxEntries: 60)) { error in
             XCTAssertEqual((error as? POSIXError)?.code, .EFBIG)
         }
-        let directory = try SMB2Directory.read(root, on: client, maxEntries: 66)
+        let directory = try SMB2Directory.read(root, on: client, maxEntries: names.count)
         XCTAssertEqual(Set(directory.map(\.name)).subtracting([".", ".."]), Set(names))
     }
 

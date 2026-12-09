@@ -156,6 +156,46 @@ final class SMB2FileStatTests: XCTestCase {
         }
     }
 
+    func testDirectoryBudgetCountsChildrenAndBoundsDotRecords() throws {
+        let cases: [(names: [String], limit: Int, endOfListing: Bool, fits: Bool)] = [
+            ([".", ".."], 0, true, true),
+            ([".", "..", "child"], 1, true, true),
+            (["one", "two"], 1, true, false),
+            ([".", "..", "."], 0, false, false),
+        ]
+        for (names, limit, endOfListing, fits) in cases {
+            try withPeer(serve: { fd in
+                let peer = RemovalPeer(fd: fd)
+                try peer.open("dir", handle: 1, access: .listDirectory, share: [.read, .write], reparsePoint: false)
+                // A server may return dot entries and children in separate pages.
+                for name in names {
+                    let query = try receivePacket(fd)
+                    XCTAssertEqual(query.integer(at: 12, as: UInt16.self), UInt16(SMB2_QUERY_DIRECTORY.rawValue))
+                    let encodedName = try XCTUnwrap(name.data(using: .utf16LittleEndian))
+                    var entry = Data(repeating: 0, count: 80)
+                    entry.put(UInt32(encodedName.count), at: 60)
+                    entry.append(encodedName)
+                    try sendPacket(fd, queryResponse(for: query, output: entry))
+                }
+                if endOfListing {
+                    let query = try receivePacket(fd)
+                    XCTAssertEqual(query.integer(at: 12, as: UInt16.self), UInt16(SMB2_QUERY_DIRECTORY.rawValue))
+                    try sendPacket(fd, queryResponse(for: query, status: UInt32(SMB2_STATUS_NO_MORE_FILES), output: Data()))
+                }
+                try peer.close(handles: [1])
+            }) { client in
+                if fits {
+                    let entries = try SMB2Directory.read("dir", on: client, maxEntries: limit)
+                    XCTAssertEqual(entries.map(\.name), Array(names.reversed()))
+                } else {
+                    XCTAssertThrowsError(try SMB2Directory.read("dir", on: client, maxEntries: limit)) {
+                        XCTAssertEqual(($0 as? POSIXError)?.code, .EFBIG)
+                    }
+                }
+            }
+        }
+    }
+
     func testDirectoryMetadataOmitsUnknownFileIdentifiersAndLinkCounts() {
         var stat = smb2_stat_64()
         let values = stat.resourceValues(name: "item", path: "item")
