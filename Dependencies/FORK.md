@@ -4,6 +4,10 @@
 [zizicici/libsmb2](https://github.com/zizicici/libsmb2) (see `branch` in
 `.gitmodules`).
 
+The current pin, `6f32b065`, inherits AES-128-CCM and AES-128-CMAC
+acceleration on supported Apple arm64 builds from
+[upstream commit 4fa17144](https://github.com/sahlberg/libsmb2/commit/4fa17144b3b181dd1b2e4644b59c457f85474da2).
+
 ## State after the November 2026 upstream sync
 
 At the time of this sync, the pin line was `watermelon` — upstream master plus the staged lines (pr-b, the
@@ -56,7 +60,7 @@ self-containment), and Amiga/AROS SDK catch-up. The staged lines:
   branch leaking the server-side directory handle, random draws
   silently degrading to an unseeded `/dev/urandom` at early boot, and
   the DCE/RPC call tracking its pdu after a synchronously failed send.
-- `pr-aes` (upstream #521, open): AES-128 on the ARMv8 crypto
+- `pr-aes` (upstream #521): AES-128 on the ARMv8 crypto
   extensions — the x86 AES-NI treatment ported to arm64, with a
   runtime `getauxval`/architectural dispatch and portable stubs where
   the extension is unavailable. A single commit on top of upstream
@@ -109,6 +113,11 @@ the define), and `testSetAttributesMergeAndClearImmutable` /
 `testStreamReadCompleteForSlowConsumer` (this round's Swift fixes:
 attribute read-modify-write with flag preservation, and the pull-driven
 read stream).
+
+At `6f32b065`, the libsmb2 C/C++ workflow runs the ARM64 CCM
+known-answer tests with `--require-armv8`. The fork's
+`unlink-dir-unit` regression runs under `make -C tests test`, which
+the workflow does not invoke.
 
 ## Known limitations (documented, not fixed)
 
@@ -165,10 +174,6 @@ read stream).
   The existing stat ABI can carry the result. Verify a 2040 timestamp,
   including its fraction, through stat, fstat and directory enumeration
   on a 32-bit-time_t target; also retain pre-1970 read support.
-- The READ reply's DataOffset is read as 8 bits; a forged high byte is
-  ignored (data is still bounded).
-- A raw-API READ with length 0 skips the `data_length <= asked` check;
-  AMSMB2 never issues one.
 - `seek(.end)` uses the size snapshotted at open (no in-repo caller).
 - No client-side SessionId/TreeId consistency check beyond what the
   signature and transform header already cover.
@@ -189,18 +194,12 @@ read stream).
   is the share root for reads but fails inconsistently per API.
 - A change-notify reply with an empty output buffer is swallowed as an
   empty change list.
-- The CCM parameter domain of the portable (and, being a mirror of it,
-  the ARMv8) implementation is unchecked: `nlen >= 16` overflows the
-  nonce staging buffers, `mlen > 16` reads past the tag, `mlen == 0`
-  produces an empty authentication field, and `plen > 2 GiB` truncates
-  the BE32 length. All in-library callers stay inside the safe domain
-  (nonce 11, tag 16, AAD fixed at the 32-byte transform header,
-  bounded payload), so these are unreachable from AMSMB2; a future
-  parameter-domain sweep for the portable path would cover both.
-  (The RFC 3610 extended AAD length encoding from 65,280 bytes on was
-  missing from both implementations and is fixed on the pin line —
-  OpenSSL-verified across the boundary; the rest of the domain above
-  is still open.)
+- At `6f32b065`, the portable and ARMv8 built-in CCM backends share
+  an implementation that assumes SMB's nonce, tag and payload sizes.
+  It uses a two-byte length for additional authenticated data (AAD).
+  [RFC 3610 §2.2](https://www.rfc-editor.org/rfc/rfc3610#section-2.2)
+  requires an extended encoding starting at 65,280 bytes. SMB sealing
+  supplies 32 bytes of AAD in both directions.
 - Cancelling an async upload wakes a reader waiting for its input sequence
   and cancels the producer. An SMB command already in flight continues until
   completion or its network timeout. With `timeout = 0`, a stalled network
@@ -233,11 +232,4 @@ read stream).
   the handle-based attribute-tag verification needs a tag-reporting
   server (Windows, or Samba with the smb_reparse VFS module); Samba
   answers the tag query without the REPARSE bit, so the capability is
-  inert there. libsmb2 CI runs no test suite at all (no `make check`
-  step), so the batch's new regression tests only run locally.
-- Upstream's Apple build config has no accelerated AES backend: SMB3
-  encryption/signing runs the portable C AES (~52 MB/s seal, ~100 MB/s
-  signing on arm64; cf. upstream issue #500). The fork's answer is
-  `pr-aes` / upstream #521 (ARMv8 crypto extensions, ~0.9 GB/s seal,
-  ~2.4 GB/s signing), which the pin line already carries ahead of the
-  merge.
+  inert there.
