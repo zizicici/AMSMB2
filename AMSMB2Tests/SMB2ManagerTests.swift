@@ -988,6 +988,9 @@ class SMB2ManagerTests: XCTestCase, @unchecked Sendable {
             return true
         }) { _ in upload.fulfill() }
         await fulfillment(of: [inProgress], timeout: 10)
+        if let otherShare = ProcessInfo.processInfo.environment["SMB_OTHER_SHARE"] {
+            try await smb.connectShare(name: otherShare, encrypted: encrypted)
+        }
         let waiting = (0..<2).map { index in
             let done = expectation(description: "cancelled graceful disconnect \(index)")
             smb.disconnectShare(gracefully: true) { error in

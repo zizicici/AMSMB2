@@ -55,13 +55,18 @@ public class SMB2Manager: NSObject, NSSecureCoding, Codable, NSCopying, CustomRe
     }
 
     private struct GracefulDisconnect: Sendable {
-        let client: SMB2Client?
+        let clients: [SMB2Client]
         let cancellation: SMB2Client.Cancellation
         let finish: @Sendable ((any Error)?) -> Void
     }
 
+    private struct WeakClient {
+        weak var client: SMB2Client?
+    }
+
     private let clientLock = NSLock()
     private var session: Session?
+    private var replacedClients: [WeakClient] = []
     private var requests = Requests()
     private var draining: [ObjectIdentifier: GracefulDisconnect] = [:]
 
@@ -86,6 +91,11 @@ public class SMB2Manager: NSObject, NSSecureCoding, Codable, NSCopying, CustomRe
             throw POSIXError(.ECANCELED)
         }
         let previous = session
+        if let previous, previous.client !== client {
+            // A transfer or a pull stream may still own the previous share.
+            replacedClients.removeAll { $0.client == nil }
+            replacedClients.append(WeakClient(client: previous.client))
+        }
         session = Session(client: client, encrypted: encrypted)
         clientLock.unlock()
         // Client destruction may acquire the context lock and perform I/O.
@@ -380,7 +390,9 @@ public class SMB2Manager: NSObject, NSSecureCoding, Codable, NSCopying, CustomRe
         gracefully: Bool = false, completionHandler: SimpleCompletionHandler = nil
     ) {
         clientLock.lock()
-        let target = session?.client
+        var clients = replacedClients.compactMap(\.client)
+        if let session { clients.append(session.client) }
+        replacedClients.removeAll()
         let submitted = requests
         let cancellation = submitted.cancellation
         let next = Requests()
@@ -389,7 +401,7 @@ public class SMB2Manager: NSObject, NSSecureCoding, Codable, NSCopying, CustomRe
         requests = next
         session = nil
         if gracefully {
-            draining[ObjectIdentifier(cancellation)] = GracefulDisconnect(client: target, cancellation: cancellation) { [q] error in
+            draining[ObjectIdentifier(cancellation)] = GracefulDisconnect(clients: clients, cancellation: cancellation) { [q] error in
                 closed.leave()
                 if let completionHandler { q.async { completionHandler(error) } }
             }
@@ -397,11 +409,15 @@ public class SMB2Manager: NSObject, NSSecureCoding, Codable, NSCopying, CustomRe
             submitted.previousDisconnect.notify(queue: q) { [self] in
                 submitted.operations.notify(queue: q) { [self] in
                     let id = ObjectIdentifier(cancellation)
-                    let client = clientLock.withLock { draining[id]?.client }
-                    let result = Result<Void, any Error> { try client?.disconnect() }
+                    let clients = clientLock.withLock { draining[id]?.clients ?? [] }
+                    var failure: (any Error)?
+                    for client in clients {
+                        do { try client.disconnect() }
+                        catch { if failure == nil { failure = error } }
+                    }
                     // A force-disconnect that took this record owns its completion.
                     let pending = clientLock.withLock { draining.removeValue(forKey: id) }
-                    if let pending { Self.simpleResult(pending.finish)(result) }
+                    pending?.finish(failure)
                 }
             }
         } else {
@@ -410,10 +426,10 @@ public class SMB2Manager: NSObject, NSSecureCoding, Codable, NSCopying, CustomRe
             clientLock.unlock()
             cancellation.cancel(on: q)
             for old in pending { old.cancellation.cancel(on: q) }
-            q.async {
-                target?.destroyContext()
+            q.async { [clients] in
+                for client in clients { client.destroyContext() }
                 for old in pending {
-                    old.client?.destroyContext()
+                    for client in old.clients { client.destroyContext() }
                     old.finish(POSIXError(.ECANCELED))
                 }
                 // Wait for preceding teardowns, independently of retired local I/O.
