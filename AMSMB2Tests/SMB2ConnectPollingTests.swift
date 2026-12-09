@@ -34,6 +34,14 @@ final class SMB2ConnectPollingTests: XCTestCase {
     }
 
     func testImmediateDisconnectInterruptsPendingHandshakeWithTimeoutDisabled() throws {
+        try checkPendingHandshakeCancellation(afterGracefulDisconnect: false)
+    }
+
+    func testImmediateDisconnectInterruptsAnEarlierGracefulDisconnect() throws {
+        try checkPendingHandshakeCancellation(afterGracefulDisconnect: true)
+    }
+
+    private func checkPendingHandshakeCancellation(afterGracefulDisconnect: Bool) throws {
         let listener = socket(AF_INET, streamSocket, 0)
         defer { _ = close(listener) }
         let port = try listenOnLoopback(listener)
@@ -52,12 +60,18 @@ final class SMB2ConnectPollingTests: XCTestCase {
         event = pollfd(fd: peer, events: Int16(POLLIN), revents: 0)
         guard poll(&event, 1, 5000) == 1 else { return XCTFail("No negotiation request arrived") }
 
+        var completions = [connected]
+        if afterGracefulDisconnect {
+            let drained = expectation(description: "earlier graceful disconnect completed")
+            manager.disconnectShare(gracefully: true) { _ in drained.fulfill() }
+            completions.append(drained)
+        }
         let disconnected = expectation(description: "disconnected without a server reply")
         manager.disconnectShare { error in
             XCTAssertNil(error)
             disconnected.fulfill()
         }
-        wait(for: [connected, disconnected], timeout: 4)
+        wait(for: completions + [disconnected], timeout: 4)
     }
 
     func testStalledCandidateStartsNextResolvedAddress() throws {

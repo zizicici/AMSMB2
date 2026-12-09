@@ -56,6 +56,7 @@ public class SMB2Manager: NSObject, NSSecureCoding, Codable, NSCopying, CustomRe
     private let clientLock = NSLock()
     private var session: Session?
     private var requests = Requests()
+    private var draining: [ObjectIdentifier: SMB2Client.Cancellation] = [:]
 
     var client: SMB2Client? {
         get { clientState.client }
@@ -364,6 +365,7 @@ public class SMB2Manager: NSObject, NSSecureCoding, Codable, NSCopying, CustomRe
 
      The manager releases the current session when this method is called. A subsequent connection
      may proceed during cleanup. Earlier pending connects cannot publish a session after this call.
+     A non-graceful disconnect also interrupts earlier sessions still draining on this manager.
      */
     open func disconnectShare(
         gracefully: Bool = false, completionHandler: SimpleCompletionHandler = nil
@@ -371,6 +373,15 @@ public class SMB2Manager: NSObject, NSSecureCoding, Codable, NSCopying, CustomRe
         clientLock.lock()
         let target = session
         let submitted = requests
+        let cancellation = submitted.cancellation
+        let toCancel: [SMB2Client.Cancellation]
+        if gracefully {
+            draining[ObjectIdentifier(cancellation)] = cancellation
+            toCancel = []
+        } else {
+            toCancel = Array(draining.values) + [cancellation]
+            draining.removeAll()
+        }
         let next = Requests()
         // A later graceful disconnect also waits for still-running work from an
         // earlier retirement. New operations can start immediately on their own connection.
@@ -382,16 +393,17 @@ public class SMB2Manager: NSObject, NSSecureCoding, Codable, NSCopying, CustomRe
         session = nil
         clientLock.unlock()
         if gracefully {
-            submitted.operations.notify(queue: q) {
-                do {
-                    try target?.client.disconnect()
-                    completionHandler?(nil)
-                } catch {
-                    completionHandler?(error)
+            submitted.operations.notify(queue: q) { [weak self] in
+                let result = Result<Void, any Error> {
+                    if let target { try target.client.disconnect() }
                 }
+                if let self {
+                    _ = clientLock.withLock { draining.removeValue(forKey: ObjectIdentifier(cancellation)) }
+                }
+                Self.simpleResult(completionHandler)(result)
             }
         } else {
-            submitted.cancellation.cancel(on: q)
+            for cancellation in toCancel { cancellation.cancel(on: q) }
             q.async {
                 target?.client.destroyContext()
                 completionHandler?(nil)
@@ -408,6 +420,7 @@ public class SMB2Manager: NSObject, NSSecureCoding, Codable, NSCopying, CustomRe
 
      The manager releases the current session when this method is called. A subsequent connection
      may proceed during cleanup. Earlier pending connects cannot publish a session after this call.
+     A non-graceful disconnect also interrupts earlier sessions still draining on this manager.
      */
     open func disconnectShare(gracefully: Bool = false) async throws {
         try await withCheckedThrowingContinuation { continuation in
