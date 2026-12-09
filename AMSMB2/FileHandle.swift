@@ -90,24 +90,26 @@ final class SMB2FileHandle: @unchecked Sendable {
     }
 
     convenience init(forWritingOrCreatingAtPath path: String, on client: SMB2Client) throws {
-        try self.init(writing: path, options: .create, on: client)
+        try self.init(writing: path, disposition: .openIfExists, fallbackOptions: .create, on: client)
     }
 
     convenience init(forWritingAtPath path: String, on client: SMB2Client) throws {
-        try self.init(writing: path, options: [], on: client)
+        try self.init(writing: path, disposition: .open, fallbackOptions: [], on: client)
     }
     
     convenience init(forCreatingIfNotExistsAtPath path: String, on client: SMB2Client) throws {
-        try self.init(writing: path, options: [.create, .exclusiveCreate], on: client)
+        try self.init(writing: path, disposition: .create, fallbackOptions: [.create, .exclusiveCreate], on: client)
     }
 
-    private convenience init(writing path: String, options: FileDescriptor.OpenOptions, on client: SMB2Client) throws {
+    private convenience init(
+        writing path: String, disposition: CreateDisposition, fallbackOptions: FileDescriptor.OpenOptions, on client: SMB2Client
+    ) throws {
         do {
             try self.init(path: path, desiredAccess: .writeData, shareAccess: [.read, .write],
-                          createDisposition: .init(options: options), createOptions: .nonDirectoryFile, on: client)
+                          createDisposition: disposition, createOptions: .nonDirectoryFile, on: client)
         } catch POSIXError.ENOLINK {
             // libsmb2 resolves relative symlinks when the server stops on a path component.
-            try self.init(path, .writeOnly, options: options, on: client)
+            try self.init(path, .writeOnly, options: fallbackOptions, on: client)
         }
     }
 
@@ -611,34 +613,8 @@ extension SMB2FileHandle {
     }
     
     struct CreateDisposition: RawRepresentable, Sendable {
-        var rawValue: UInt32
-        
-        init(rawValue: UInt32) {
-            self.rawValue = rawValue
-        }
-        
-        init(options: FileDescriptor.OpenOptions) {
-            if options.contains(.create) {
-                if options.contains(.exclusiveCreate) {
-                    self = .create
-                } else if options.contains(.truncate) {
-                    self = .overwriteIfExists
-                } else {
-                    self = .openIfExists
-                }
-            } else {
-                if options.contains(.truncate) {
-                    self = .overwrite
-                } else {
-                    self = .open
-                }
-            }
-        }
-        
-        /// If the file already exists, supersede it. Otherwise, create the file.
-        /// This value SHOULD NOT be used for a printer object.
-        static let supersede = Self(rawValue: SMB2_FILE_SUPERSEDE)
-        
+        let rawValue: UInt32
+
         /// If the file already exists, return success; otherwise, fail the operation.
         /// MUST NOT be used for a printer object.
         static let open = Self(rawValue: SMB2_FILE_OPEN)
@@ -649,14 +625,6 @@ extension SMB2FileHandle {
         /// Open the file if it already exists; otherwise, create the file.
         /// This value SHOULD NOT be used for a printer object.
         static let openIfExists = Self(rawValue: SMB2_FILE_OPEN_IF)
-        
-        /// Overwrite the file if it already exists; otherwise, fail the operation.
-        /// MUST NOT be used for a printer object.
-        static let overwrite = Self(rawValue: SMB2_FILE_OVERWRITE)
-        
-        /// Overwrite the file if it already exists; otherwise, create the file.
-        /// This value SHOULD NOT be used for a printer object.
-        static let overwriteIfExists = Self(rawValue: SMB2_FILE_OVERWRITE_IF)
     }
     
     struct CreateOptions: OptionSet, Sendable {
