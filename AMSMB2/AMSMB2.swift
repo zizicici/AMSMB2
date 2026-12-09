@@ -37,8 +37,6 @@ public class SMB2Manager: NSObject, NSSecureCoding, Codable, NSCopying, CustomRe
     public typealias SimpleCompletionHandler = (@Sendable (_ error: (any Error)?) -> Void)?
     public typealias ReadProgressHandler = (@Sendable (_ bytes: Int64, _ total: Int64) -> Bool)?
     public typealias WriteProgressHandler = (@Sendable (_ bytes: Int64) -> Bool)?
-    fileprivate typealias CopyProgressHandler = (@Sendable
-        (_ bytes: Int64, _ soFar: Int64, _ total: Int64) -> Int64?)?
 
     private struct Session: Sendable {
         let client: SMB2Client
@@ -480,7 +478,13 @@ public class SMB2Manager: NSObject, NSSecureCoding, Codable, NSCopying, CustomRe
         completionHandler: @Sendable @escaping (_ result: Result<[[URLResourceKey: any Sendable]], any Error>) -> Void
     ) {
         with(completionHandler: completionHandler) { client in
-            try self.listDirectory(client: client, path: path, recursive: recursive)
+            try self.mapDirectory(client: client, path: path, recursive: recursive) { relativePath, entry in
+                var result: [URLResourceKey: any Sendable] = [
+                    .nameKey: entry.name, .pathKey: path.appendingPath(relativePath, isDirectory: entry.st.isDirectory),
+                ]
+                entry.st.populateResourceValue(&result)
+                return result
+            }
         }
     }
 
@@ -1744,45 +1748,29 @@ extension SMB2Manager {
         }
     }
 
-    private func listDirectory(client: SMB2Client, path: String, recursive: Bool) throws
-        -> [[URLResourceKey: any Sendable]]
-    {
-        var contents = [[URLResourceKey: any Sendable]]()
-        // Iterative DFS. This used to recurse per subdirectory on GCD worker
-        // threads (512 KiB stacks) and crashed at ~340 levels in debug /
-        // ~1500 in release — with the depth driven entirely by the server's
-        // replies. Pushing subdirectories in reverse keeps the old pre-order:
-        // a directory's entries, then each subtree completely before the
-        // next sibling.
-        var pending: [String] = [path]
-        while let current = pending.popLast() {
+    /// Visit each directory before its descendants, in the order used by contentsOfDirectory.
+    private func mapDirectory<T>(
+        client: SMB2Client, path: String, recursive: Bool,
+        transform: (String, SMB2DirectoryEntry) throws -> T
+    ) throws -> [T] {
+        var contents = [T]()
+        var pending = [""]
+        while let parent = pending.popLast() {
+            let current = parent.isEmpty ? path : path.appendingPath(parent, isDirectory: true)
             if recursive {
-                try SMB2Manager.checkRecursiveListingBudget(
-                    entries: contents.count, pathUTF16Count: current.utf16.count
-                )
+                try Self.checkRecursiveListingBudget(entries: contents.count, pathUTF16Count: current.utf16.count)
             }
-            // The per-pop budget check above cannot see inside this
-            // directory's drain, so hand the remaining budget down and let
-            // the drain abort mid-way on a hostile flat-wide listing.
-            let dir = try SMB2Directory(
+            let entries = try SMB2Directory.read(
                 current.trimmedPath, on: client,
-                maxEntries: recursive
-                    ? SMB2Manager.recursiveListingMaxEntries - contents.count : nil
+                maxEntries: recursive ? Self.recursiveListingMaxEntries - contents.count : nil
             )
-            var subDirectories = [String]()
-            for ent in dir {
-                let name = ent.name
-                if [".", ".."].contains(name) { continue }
-                var result = [URLResourceKey: any Sendable]()
-                result[.nameKey] = name
-                result[.pathKey] = current.appendingPath(name, isDirectory: ent.st.isDirectory)
-                ent.st.populateResourceValue(&result)
-                contents.append(result)
-                if recursive, ent.st.isDirectory {
-                    subDirectories.append(current.appendingPath(name, isDirectory: true))
-                }
+            var subdirectories = [String]()
+            for entry in entries where entry.name != "." && entry.name != ".." {
+                let relativePath = parent.isEmpty ? entry.name : parent + "/" + entry.name
+                contents.append(try transform(relativePath, entry))
+                if recursive, entry.st.isDirectory { subdirectories.append(relativePath) }
             }
-            pending.append(contentsOf: subDirectories.reversed())
+            pending.append(contentsOf: subdirectories.reversed())
         }
         return contents
     }
@@ -1790,59 +1778,51 @@ extension SMB2Manager {
     private func recursiveCopyIterator(
         client: SMB2Client, fromPath path: String, toPath: String, recursive: Bool,
         progress: ReadProgressHandler,
-        handle: (
-            _ client: SMB2Client, _ path: String, _ toPath: String,
-            _ progress: CopyProgressHandler
-        ) throws -> Int64?
+        handle: (SMB2Client, String, String, ReadProgressHandler) throws -> Int64?
     ) throws {
-        let stat = try client.stat(path)
-        if stat.isDirectory {
-            let list = try SMB2CopyDirectory.prepare(from: path, to: toPath, on: client) {
-                try listDirectory(client: client, path: path, recursive: recursive).sortedByPath(.orderedAscending)
-            }
-            let overallSize = list.overallSize
-            let sourceDepth = path.smbPathComponents.count
+        guard try client.statWithLinkFallback(path).isDirectory else {
+            _ = try handle(client, path, toPath, progress)
+            return
+        }
 
-            var totalCopied: Int64 = 0
-            for item in list {
-                let itemPath = try item.path.unwrap()
-                // listDirectory constructs every item path under the supplied root.
-                let relativePath = itemPath.smbPathComponents.dropFirst(sourceDepth).joined(separator: "/")
-                let destPath = toPath.appendingPath(relativePath)
-                if item.isDirectory {
-                    try client.mkdir(destPath)
-                } else {
-                    let bytes = try handle(
-                        client, itemPath, destPath
-                    ) { [totalCopied] bytes, soFar, _ -> Int64? in
-                        if let progress {
-                            return progress(totalCopied + soFar, overallSize) ? bytes : nil
-                        } else {
-                            return bytes
-                        }
-                    }
-                    if let bytes {
-                        totalCopied += bytes
-                    } else {
-                        break
-                    }
+        let entries = try SMB2CopyDirectory.prepare(from: path, to: toPath, on: client) {
+            try mapDirectory(client: client, path: path, recursive: recursive) { relativePath, entry in
+                if entry.st.isDirectory {
+                    return .init(path: relativePath, kind: .directory(id: entry.st.smb2_ino))
                 }
+                var size = entry.st.smb2_size
+                if entry.st.resourceType == .link, progress != nil {
+                    let target = try SMB2FileHandle(forReadingAtPath: path.appendingPath(relativePath), on: client)
+                    defer { try? target.close() }
+                    size = try target.fstat().smb2_size
+                }
+                return .init(path: relativePath, kind: .file(size: Int64(clamping: size)))
             }
-        } else {
-            _ = try handle(
-                client, path, toPath
-            ) { bytes, soFar, total -> Int64? in
-                if let progress {
-                    return progress(soFar, total) ? bytes : nil
-                } else {
-                    return bytes
+        }
+
+        let total = entries.reduce(Int64(0)) { sum, entry in
+            guard case let .file(size) = entry.kind else { return sum }
+            return SMB2CopyDirectory.addBytes(sum, size)
+        }
+        var copied: Int64 = 0
+        for entry in entries {
+            let destination = toPath.appendingPath(entry.path)
+            switch entry.kind {
+            case .directory:
+                try client.mkdir(destination)
+            case .file:
+                let fileProgress: ReadProgressHandler = progress.map { report in
+                    { @Sendable [copied] bytes, _ in report(SMB2CopyDirectory.addBytes(copied, bytes), total) }
                 }
+                guard let bytes = try handle(client, path.appendingPath(entry.path), destination, fileProgress)
+                else { return }
+                copied = SMB2CopyDirectory.addBytes(copied, bytes)
             }
         }
     }
 
     private func copyFile(
-        client: SMB2Client, fromPath path: String, toPath: String, progress: CopyProgressHandler
+        client: SMB2Client, fromPath path: String, toPath: String, progress: ReadProgressHandler
     ) throws -> Int64? {
         let fileSource = try SMB2FileHandle(forReadingAtPath: path, on: client)
         defer { try? fileSource.close() }
@@ -1862,21 +1842,18 @@ extension SMB2Manager {
                 serverLimit = limit
                 continue
             }
-            if let progress {
-                shouldContinue = progress(Int64(length), Int64(offset) + Int64(length), size) != nil
-            }
-
-            if !shouldContinue {
+            offset += UInt64(length)
+            if progress?(Int64(offset), size) == false {
+                shouldContinue = false
                 break
             }
-            offset += UInt64(length)
         }
         try fileDest.close(requireAcknowledgement: true)
         return shouldContinue ? size : nil
     }
 
     private func copyContentsOfFile(
-        client: SMB2Client, fromPath path: String, toPath: String, progress: CopyProgressHandler
+        client: SMB2Client, fromPath path: String, toPath: String, progress: ReadProgressHandler
     ) throws -> Int64? {
         let fileRead = try SMB2FileHandle(forReadingAtPath: path, on: client)
         defer { try? fileRead.close() }
@@ -1892,8 +1869,7 @@ extension SMB2Manager {
             let data = try fileRead.read()
             if data.isEmpty { break }
             written += Int64(try fileWrite.write(toAbsoluteOffset: UInt64(written), data: data))
-            let offset = try fileRead.seek(offset: 0, from: .current)
-            if let progress, progress(written, offset, size) == nil {
+            if progress?(written, size) == false {
                 cancelled = true
                 break
             }

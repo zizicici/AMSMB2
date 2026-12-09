@@ -17,19 +17,18 @@ struct SMB2DirectoryEntry {
 }
 
 /// A snapshot copied from one native directory page at a time.
-final class SMB2Directory: Collection {
-    private let entries: [SMB2DirectoryEntry]
-
-    init(_ path: String, on client: SMB2Client, maxEntries: Int? = nil) throws {
+enum SMB2Directory {
+    static func read(_ path: String, on client: SMB2Client, maxEntries: Int? = nil) throws -> [SMB2DirectoryEntry] {
         let start = ProcessInfo.processInfo.systemUptime
         let directory = try SMB2FileHandle(
             path: path, desiredAccess: .listDirectory,
             createDisposition: .open, createOptions: .directoryFile, since: start, on: client
         )
         do {
-            entries = try Self.read(directory, on: client, maxEntries: maxEntries, start: start)
+            let entries = try Self.read(directory, on: client, maxEntries: maxEntries, start: start)
             try directory.close(since: start)
             try client.checkDeadline(since: start)
+            return entries
         } catch {
             // A deadline can expire between requests while the session remains
             // healthy. Release its remote handle without delaying this caller.
@@ -56,27 +55,4 @@ final class SMB2Directory: Collection {
         return entries
     }
 
-    func makeIterator() -> IndexingIterator<[SMB2DirectoryEntry]> {
-        entries.makeIterator()
-    }
-
-    var startIndex: Int {
-        entries.startIndex
-    }
-
-    var endIndex: Int {
-        entries.endIndex
-    }
-
-    var count: Int {
-        entries.count
-    }
-
-    subscript(index: Int) -> SMB2DirectoryEntry {
-        entries[index]
-    }
-
-    func index(after index: Int) -> Int {
-        entries.index(after: index)
-    }
 }

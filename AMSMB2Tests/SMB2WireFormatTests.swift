@@ -182,11 +182,7 @@ final class SMB2WireFormatTests: XCTestCase {
     // MARK: overallSize saturates instead of trapping
 
     func test_overallSizeSaturates() {
-        let huge = NSNumber(value: Int64(5_000_000_000_000_000_000))
-        let entry: [URLResourceKey: any Sendable] = [
-            .isRegularFileKey: NSNumber(value: true), .fileSizeKey: huge,
-        ]
-        // Two "legal" sizes whose sum exceeds Int64.max used to trap.
-        XCTAssertEqual([entry, entry].overallSize, Int64.max)
+        let huge: Int64 = 5_000_000_000_000_000_000
+        XCTAssertEqual(SMB2CopyDirectory.addBytes(huge, huge), .max)
     }
 }

@@ -2,10 +2,23 @@ import Foundation
 import SMB2
 
 struct SMB2CopyDirectory {
-    typealias Listing = [[URLResourceKey: any Sendable]]
+    struct Entry {
+        enum Kind: Equatable {
+            case directory(id: UInt64)
+            case file(size: Int64)
+        }
+
+        let path: String
+        let kind: Kind
+    }
+
+    static func addBytes(_ first: Int64, _ second: Int64) -> Int64 {
+        let (sum, overflow) = first.addingReportingOverflow(second)
+        return overflow ? .max : sum
+    }
 
     static func prepare(from path: String, to destination: String, on client: SMB2Client,
-                        list: () throws -> Listing) throws -> Listing {
+                        list: () throws -> [Entry]) throws -> [Entry] {
         let sourceParts = path.smbPathComponents
         let destinationParts = destination.smbPathComponents
         if contains(sourceParts, destinationParts), !destinationParts.dropFirst(sourceParts.count).contains("..") {
@@ -15,7 +28,6 @@ struct SMB2CopyDirectory {
                                         shareAccess: .read, createDisposition: .open, createOptions: .directoryFile, on: client)
         defer { try? source.close() }
         let sourceID = try source.fstat().smb2_ino
-        let contents = try list()
         let parentPath = destination.trimmedPath.pathComponents.dirName
         // A data/traverse access bit makes the no-delete-sharing reservation effective.
         // A drop-box may grant permission to add subdirectories without allowing metadata reads.
@@ -29,6 +41,7 @@ struct SMB2CopyDirectory {
         }
         defer { try? parent.close() }
         let parentID = try metadata { try parent.fstat().smb2_ino } ?? 0
+        let contents = try list()
         if isListed(parentID, sourceID: sourceID, contents: contents) { throw POSIXError(.EINVAL) }
         if parentPath.isEmpty, parentID != 0, sourceID != 0 {
             try client.mkdir(destination)
@@ -49,10 +62,8 @@ struct SMB2CopyDirectory {
         candidate.starts(with: source, by: { $0.utf16.elementsEqual($1.utf16) })
     }
 
-    static func isListed(_ id: UInt64, sourceID: UInt64, contents: Listing) -> Bool {
-        id != 0 && (id == sourceID || contents.contains {
-            $0.isDirectory && ($0[.documentIdentifierKey] as? NSNumber)?.uint64Value == id
-        })
+    static func isListed(_ id: UInt64, sourceID: UInt64, contents: [Entry]) -> Bool {
+        id != 0 && (id == sourceID || contents.contains { $0.kind == .directory(id: id) })
     }
 
     private static func metadata<T>(_ lookup: () throws -> T?) throws -> T? {

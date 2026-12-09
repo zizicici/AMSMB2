@@ -429,10 +429,10 @@ class SMB2ManagerTests: XCTestCase, @unchecked Sendable {
         let names = (0..<64).map { prefix + String($0) }
         for name in names { try client.mkdir(root + "/" + name) }
 
-        XCTAssertThrowsError(try SMB2Directory(root, on: client, maxEntries: 60)) { error in
+        XCTAssertThrowsError(try SMB2Directory.read(root, on: client, maxEntries: 60)) { error in
             XCTAssertEqual((error as? POSIXError)?.code, .EFBIG)
         }
-        let directory = try SMB2Directory(root, on: client, maxEntries: 66)
+        let directory = try SMB2Directory.read(root, on: client, maxEntries: 66)
         XCTAssertEqual(Set(directory.map(\.name)).subtracting([".", ".."]), Set(names))
     }
 
@@ -1093,6 +1093,41 @@ class SMB2ManagerTests: XCTestCase, @unchecked Sendable {
         let second = try await smb.contents(atPath: "\(rootCopy)/second")
         XCTAssertEqual(nested, Data([0x04]))
         XCTAssertEqual(second, Data([0x05]))
+    }
+
+    func testCopyFileLinkDirectlyAndInDirectoryProgress() async throws {
+        let smb = try XCTUnwrap(SMB2Manager(url: server, credential: credential))
+        try await smb.connectShare(name: share, encrypted: encrypted)
+        let root = folderName(postfix: UUID().uuidString)
+        try await smb.createDirectory(atPath: root)
+        addTeardownBlock { try? await smb.removeItem(atPath: root) }
+
+        let source = root + "/source"
+        let link = source + "/alias"
+        let payload = Data(repeating: 0x41, count: 4096)
+        try await smb.createDirectory(atPath: source)
+        try await smb.write(data: payload, toPath: source + "/ordinary", progress: nil)
+        try await smb.createSymbolicLink(atPath: link, withDestinationPath: "ordinary")
+
+        let direct = root + "/direct"
+        try await smb.copyItem(atPath: link, toPath: direct, recursive: false, progress: nil)
+        let directCopy = try await smb.contents(atPath: direct)
+        XCTAssertEqual(directCopy, payload)
+
+        let expected = Int64(payload.count * 2)
+        let last = ManagedAtomic<Int64>(0)
+        let destination = root + "/directory"
+        try await smb.copyItem(atPath: source, toPath: destination, recursive: true) { copied, total in
+            XCTAssertEqual(total, expected)
+            XCTAssertLessThanOrEqual(copied, total)
+            last.store(copied, ordering: .relaxed)
+            return true
+        }
+        XCTAssertEqual(last.load(ordering: .relaxed), expected)
+        for name in ["alias", "ordinary"] {
+            let file = try await smb.contents(atPath: destination + "/" + name)
+            XCTAssertEqual(file, payload)
+        }
     }
 
     func testCopyItemTrailingSlashLandsChildrenInsideDestination() async throws {

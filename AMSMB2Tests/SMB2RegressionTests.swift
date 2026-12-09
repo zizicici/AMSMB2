@@ -71,11 +71,10 @@ final class SMB2RegressionTests: XCTestCase {
     }
 
     func testCopyParentIdentifiesOnlyKnownDirectories() {
-        let directory: [URLResourceKey: any Sendable] = [.isDirectoryKey: NSNumber(value: true),
-                                                         .documentIdentifierKey: NSNumber(value: 27)]
-        let file: [URLResourceKey: any Sendable] = [.isDirectoryKey: NSNumber(value: false),
-                                                    .documentIdentifierKey: NSNumber(value: 33)]
-        let contents = [directory, file]
+        let contents = [
+            SMB2CopyDirectory.Entry(path: "dir", kind: .directory(id: 27)),
+            SMB2CopyDirectory.Entry(path: "file", kind: .file(size: 33)),
+        ]
         XCTAssertTrue(SMB2CopyDirectory.isListed(11, sourceID: 11, contents: contents))
         XCTAssertTrue(SMB2CopyDirectory.isListed(27, sourceID: 11, contents: contents))
         XCTAssertFalse(SMB2CopyDirectory.isListed(33, sourceID: 11, contents: contents))

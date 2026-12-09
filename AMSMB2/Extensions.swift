@@ -141,27 +141,6 @@ extension Dictionary where Key == URLResourceKey {
     }
 }
 
-extension Array where Element == [URLResourceKey: any Sendable] {
-    func sortedByPath(_ comparison: ComparisonResult) -> [[URLResourceKey: any Sendable]] {
-        sorted {
-            guard let firstPath = $0.path, let secPath = $1.path else {
-                return false
-            }
-            return firstPath.localizedStandardCompare(secPath) == comparison
-        }
-    }
-
-    var overallSize: Int64 {
-        reduce(0) { result, value -> Int64 in
-            guard value.isRegularFile else { return result }
-            // Saturate instead of trapping: two fabricated >4EiB sizes from
-            // a malicious listing would otherwise crash the caller.
-            let (sum, overflow) = result.addingReportingOverflow(value.fileSize ?? 0)
-            return overflow ? Int64.max : sum
-        }
-    }
-}
-
 extension Array where Element == SMB2Share {
     func map(enumerateHidden: Bool) -> [(name: String, comment: String)] {
         var shares = self

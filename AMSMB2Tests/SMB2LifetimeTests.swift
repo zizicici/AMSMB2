@@ -40,7 +40,7 @@ final class SMB2LifetimeTests: XCTestCase {
             XCTAssertThrowsError(try SMB2FileHandle(forReadingAtPath: "file", includingAttributes: includeAttributes,
                                                     on: client)) { XCTAssertEqual(($0 as? POSIXError)?.code, .EACCES) }
         }
-        XCTAssertThrowsError(try SMB2Directory("folder", on: client)) { XCTAssertEqual(($0 as? POSIXError)?.code, .EACCES) }
+        XCTAssertThrowsError(try SMB2Directory.read("folder", on: client)) { XCTAssertEqual(($0 as? POSIXError)?.code, .EACCES) }
         XCTAssertThrowsError(try client.resize("file", to: 5)) { XCTAssertEqual(($0 as? POSIXError)?.code, .EACCES) }
     }
 
