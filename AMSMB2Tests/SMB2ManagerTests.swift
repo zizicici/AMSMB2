@@ -1230,6 +1230,34 @@ class SMB2ManagerTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(attribs.fileSize, Int64(data.count))
     }
 
+    func testCopyStopsBetweenFilesWhenProgressStopsOnTheLastChunk() async throws {
+        let smb = try XCTUnwrap(SMB2Manager(url: server, credential: credential))
+        try await smb.connectShare(name: share, encrypted: encrypted)
+        let root = folderName(postfix: UUID().uuidString)
+        try await smb.createDirectory(atPath: root)
+        addTeardownBlock { try? await smb.removeItem(atPath: root) }
+        let source = root + "/source"
+        try await smb.createDirectory(atPath: source)
+        for name in ["first", "second"] {
+            try await smb.write(data: Data([7]), toPath: source + "/" + name, progress: nil)
+        }
+        let copies = [smb.copyItem(atPath:toPath:recursive:progress:completionHandler:),
+                      smb.copyContentsOfItem(atPath:toPath:recursive:progress:completionHandler:)]
+        for (index, copy) in copies.enumerated() {
+            let destination = root + "/copy\(index)"
+            try await withCheckedThrowingContinuation { continuation in
+                copy(source, destination, true, { bytes, total in
+                    XCTAssertEqual(bytes, 1)
+                    XCTAssertEqual(total, 2)
+                    return false
+                }, asyncHandler(continuation))
+            }
+            let entries = try await smb.contentsOfDirectory(atPath: destination)
+            XCTAssertEqual(entries.count, 1)
+            XCTAssertEqual(entries.first?.fileSize, 1)
+        }
+    }
+
     func testMove() async throws {
         let smb = SMB2Manager(url: server, credential: credential)!
         let source = folderName()

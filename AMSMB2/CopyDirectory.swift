@@ -129,11 +129,10 @@ extension SMB2CopyDirectory {
         client: SMB2Client, fromPath path: String, toPath: String, recursive: Bool,
         progress takeProgress: () throws -> SMB2FileOperations.ReadProgressHandler, serverSide: Bool
     ) throws {
-        let handle = serverSide ? copyFile : copyContentsOfFile
         let isDirectory = try client.statWithLinkFallback(path).isDirectory
         let progress = try takeProgress()
         guard isDirectory else {
-            _ = try handle(client, path, toPath, progress)
+            _ = try copyFile(client: client, from: path, to: toPath, serverSide: serverSide, progress: progress)
             return
         }
 
@@ -148,64 +147,48 @@ extension SMB2CopyDirectory {
                 let fileProgress: SMB2FileOperations.ReadProgressHandler = progress.map { report in
                     { @Sendable [copied] bytes, _ in report(SMB2CopyDirectory.addBytes(copied, bytes), total) }
                 }
-                guard let bytes = try handle(client, path.appendingPath(entry.path), destination, fileProgress)
-                else { return }
+                guard let bytes = try copyFile(client: client, from: path.appendingPath(entry.path), to: destination,
+                                               serverSide: serverSide, progress: fileProgress) else { return }
                 copied = SMB2CopyDirectory.addBytes(copied, bytes)
             }
         }
     }
 
     private static func copyFile(
-        client: SMB2Client, fromPath path: String, toPath: String, progress: SMB2FileOperations.ReadProgressHandler
+        client: SMB2Client, from path: String, to destination: String, serverSide: Bool,
+        progress: SMB2FileOperations.ReadProgressHandler
     ) throws -> Int64? {
-        let fileSource = try SMB2FileHandle(forReadingAtPath: path, on: client)
-        defer { try? fileSource.close() }
-        let size = Int64(clamping: try fileSource.fstat().smb2_size)
-        let sourceKey = try fileSource.requestResumeKey()
-        let preferredSize = UInt32(min(SMB2FileHandle.optimizedWriteSize(on: client), 1_048_576))
-        let fileDest = try SMB2FileHandle(forCreatingIfNotExistsAtPath: toPath, on: client)
-        defer { try? fileDest.close() }
+        let source = try SMB2FileHandle(forReadingAtPath: path, on: client)
+        defer { try? source.close() }
+        let size = Int64(clamping: try source.fstat().smb2_size)
+        // A rejected resume-key request must leave the destination uncreated.
+        let key = try serverSide ? source.requestResumeKey() : nil
+        let target = try SMB2FileHandle(forCreatingIfNotExistsAtPath: destination, on: client)
+        defer { try? target.close() }
+        let preferredSize = serverSide ? min(SMB2FileHandle.optimizedWriteSize(on: client), 1 << 20) : source.optimizedReadSize
         var serverLimit: UInt32?
-        var shouldContinue = true
-        var offset: UInt64 = 0
-        while offset < UInt64(size) {
-            let length = UInt32(min(UInt64(serverLimit ?? preferredSize), UInt64(size) - offset))
-            let chunk = smb2_srv_copychunk(source_offset: offset, target_offset: offset, length: length, reserved: 0)
-            if let limit = try fileDest.copyChunk(chunk, resumeKey: sourceKey) {
-                guard serverLimit == nil else { throw POSIXError(.EINVAL) }
-                serverLimit = limit
-                continue
-            }
-            offset += UInt64(length)
-            if progress?(Int64(offset), size) == false {
-                shouldContinue = false
-                break
-            }
-        }
-        try fileDest.close(requireAcknowledgement: true)
-        return shouldContinue ? size : nil
-    }
-
-    private static func copyContentsOfFile(
-        client: SMB2Client, fromPath path: String, toPath: String, progress: SMB2FileOperations.ReadProgressHandler
-    ) throws -> Int64? {
-        let fileRead = try SMB2FileHandle(forReadingAtPath: path, on: client)
-        defer { try? fileRead.close() }
-        let size = Int64(clamping: try fileRead.fstat().smb2_size)
-        let fileWrite = try SMB2FileHandle(forCreatingIfNotExistsAtPath: toPath, on: client)
-        defer { try? fileWrite.close() }
-        let chunkSize = fileRead.optimizedReadSize
         var range = SMBTransferRange(end: size)
-        var cancelled = false
-        while let chunk = try range.read(upTo: chunkSize, requireFullLength: true, using: fileRead.read(length:)) {
-            _ = try fileWrite.write(toAbsoluteOffset: UInt64(chunk.offset), data: chunk.data)
-            if progress?(range.offset, size) == false {
-                cancelled = true
-                break
+        var shouldContinue = true
+        while shouldContinue, range.offset < size {
+            if let key {
+                let length = UInt32(range.nextLength(upTo: serverLimit.map(Int.init) ?? preferredSize))
+                let offset = UInt64(range.offset)
+                let chunk = smb2_srv_copychunk(source_offset: offset, target_offset: offset, length: length, reserved: 0)
+                if let limit = try target.copyChunk(chunk, resumeKey: key) {
+                    guard serverLimit == nil else { throw POSIXError(.EINVAL) }
+                    serverLimit = limit
+                    continue
+                }
+                range.offset += Int64(length)
+            } else {
+                guard let chunk = try range.read(upTo: preferredSize, requireFullLength: true, using: source.read(length:))
+                else { break }
+                _ = try target.write(toAbsoluteOffset: UInt64(chunk.offset), data: chunk.data)
             }
+            shouldContinue = progress?(range.offset, size) != false
         }
-        try fileWrite.fsync()
-        try fileWrite.close(requireAcknowledgement: true)
-        return cancelled ? nil : range.offset
+        if !serverSide { try target.fsync() }
+        try target.close(requireAcknowledgement: true)
+        return shouldContinue ? range.offset : nil
     }
 }
