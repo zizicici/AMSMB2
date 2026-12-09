@@ -379,35 +379,6 @@ final class SMB2FileHandle: @unchecked Sendable {
         return size > 0 ? Int(clamping: size) : Self.unnegotiatedChunkSize
     }
 
-    func write<DataType: DataProtocol>(data: DataType) throws -> Int {
-        precondition(
-            data.count <= Int32.max, "Data bigger than Int32.max can't be handled by libsmb2."
-        )
-
-        // Loop over short writes: libsmb2 caps each Write at the negotiated
-        // size and reports the accepted count.
-        var written = 0
-        try Data(data).withUnsafeBytes { buffer in
-            while written < buffer.count {
-                let base = buffer.baseAddress!.advanced(by: written)
-                let result = try client.async_await { context, cbPtr -> Int32 in
-                    smb2_write_async(
-                        context, try self.handle.unwrap(), base, .init(buffer.count - written),
-                        SMB2Client.generic_handler, cbPtr
-                    )
-                }
-                // A server that accepts a non-empty Write but reports zero
-                // bytes written would spin this loop forever (each round
-                // trip satisfies the timeout); treat it as an error.
-                guard result > 0 else {
-                    throw POSIXError(.ioError, description: "Server reported zero bytes written.")
-                }
-                written += Int(result)
-            }
-        }
-        return written
-    }
-
     func write(toAbsoluteOffset offset: UInt64, data: Data) throws -> Int {
         precondition(
             data.count <= Int32.max, "Data bigger than Int32.max can't be handled by libsmb2."

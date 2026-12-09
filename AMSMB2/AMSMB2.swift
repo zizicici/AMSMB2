@@ -1891,7 +1891,7 @@ extension SMB2Manager {
         while true {
             let data = try fileRead.read()
             if data.isEmpty { break }
-            written += Int64(try fileWrite.write(data: data))
+            written += Int64(try fileWrite.write(toAbsoluteOffset: UInt64(written), data: data))
             let offset = try fileRead.seek(offset: 0, from: .current)
             if let progress, progress(written, offset, size) == nil {
                 cancelled = true

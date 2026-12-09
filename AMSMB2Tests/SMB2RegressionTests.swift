@@ -487,7 +487,7 @@ final class SMB2RegressionTests: XCTestCase {
             wait(for: [finished], timeout: 10)
         }
         let file = try SMB2FileHandle(fileDescriptor: UUID().uuid, on: client)
-        XCTAssertThrowsError(try file.write(data: Data(repeating: 0x42, count: 64))) { error in
+        XCTAssertThrowsError(try file.write(toAbsoluteOffset: 0, data: Data(repeating: 0x42, count: 64))) { error in
             XCTAssertEqual(
                 (error as? POSIXError)?.code,
                 .ENOTCONN,
@@ -532,7 +532,7 @@ final class SMB2RegressionTests: XCTestCase {
             wait(for: [finished], timeout: 10)
         }
         let file = try SMB2FileHandle(fileDescriptor: UUID().uuid, on: client)
-        XCTAssertThrowsError(try file.write(data: Data(repeating: 0x42, count: 64))) { error in
+        XCTAssertThrowsError(try file.write(toAbsoluteOffset: 0, data: Data(repeating: 0x42, count: 64))) { error in
             XCTAssertEqual((error as? POSIXError)?.code, .EIO)
         }
     }
@@ -575,7 +575,7 @@ final class SMB2RegressionTests: XCTestCase {
             wait(for: [finished], timeout: 10)
         }
         let file = try SMB2FileHandle(fileDescriptor: UUID().uuid, on: client)
-        XCTAssertEqual(try file.write(data: Data(repeating: 0x42, count: 64)), 64)
+        XCTAssertEqual(try file.write(toAbsoluteOffset: 0, data: Data(repeating: 0x42, count: 64)), 64)
     }
 
     func test_ReadWithZeroNegotiatedSizeRequestsExactlyTheCallerLength() throws {
@@ -763,7 +763,7 @@ final class SMB2RegressionTests: XCTestCase {
             wait(for: [finished], timeout: 10)
         }
         let file = try SMB2FileHandle(fileDescriptor: UUID().uuid, on: client)
-        XCTAssertThrowsError(try file.write(data: Data(repeating: 0x42, count: 1 << 20))) { error in
+        XCTAssertThrowsError(try file.write(toAbsoluteOffset: 0, data: Data(repeating: 0x42, count: 1 << 20))) { error in
             XCTAssertEqual((error as? POSIXError)?.code, .EIO)
         }
     }
