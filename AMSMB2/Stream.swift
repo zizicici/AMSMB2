@@ -67,6 +67,42 @@ struct SMB2UploadBuffer {
     }
 }
 
+/// Walk a fragmented element once, retaining the position within the current region between writes.
+private struct SMBUploadRegions<Bytes: DataProtocol> {
+    private var regions: Bytes.Regions.Iterator
+    private var region: Bytes.Regions.Element?
+    private var offset = 0
+    private(set) var remaining: Int
+
+    init(_ bytes: Bytes) {
+        regions = bytes.regions.makeIterator()
+        remaining = bytes.count
+    }
+
+    mutating func next(upTo limit: Int) -> Data? {
+        let length = min(limit, remaining)
+        guard length > 0 else { return nil }
+        var batch = Data(capacity: length)
+        while batch.count < length {
+            if region == nil { region = regions.next() }
+            guard let current = region else { break }
+            current.withUnsafeBytes { bytes in
+                let count = min(bytes.count - offset, length - batch.count)
+                if count > 0, let start = bytes.bindMemory(to: UInt8.self).baseAddress {
+                    batch.append(start.advanced(by: offset), count: count)
+                }
+                offset += count
+                if offset == bytes.count {
+                    region = nil
+                    offset = 0
+                }
+            }
+        }
+        remaining -= batch.count
+        return batch.isEmpty ? nil : batch
+    }
+}
+
 final class SMBUploadSource<Seq>: @unchecked Sendable where Seq: AsyncSequence, Seq.Element: DataProtocol, Seq: SendableMetatype, Seq.Element: SendableMetatype, Seq.AsyncIterator: SendableMetatype {
     private var makeIterator: (@Sendable () -> Seq.AsyncIterator)?
     private let spaceAvailable = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
@@ -229,15 +265,6 @@ final class SMBUploadSource<Seq>: @unchecked Sendable where Seq: AsyncSequence, 
         condition.broadcast()
     }
 
-    // A segmented DataProtocol element can represent an entire file. Materialize
-    // only the next write batch and leave the remainder in the producer's storage.
-    private func offerPrefix(_ bytes: Seq.Element.SubSequence, upTo length: Int,
-                             remaining: inout Seq.Element.SubSequence?) -> Offer {
-        let end = bytes.index(bytes.startIndex, offsetBy: length, limitedBy: bytes.endIndex) ?? bytes.endIndex
-        remaining = end == bytes.endIndex ? nil : bytes[end...]
-        return offer(bytes[..<end].contiguousSnapshot())
-    }
-
     private func prefetchData(_ makeIterator: @escaping @Sendable () -> Seq.AsyncIterator,
                               batchSize: Int) -> Task<Void, Never> {
         let space = spaceAvailable.stream
@@ -246,16 +273,25 @@ final class SMBUploadSource<Seq>: @unchecked Sendable where Seq: AsyncSequence, 
             // The task takes the factory once. Only the iterator belongs to the read loop.
             var iterator = factory.take()!()
             var wake = space.makeAsyncIterator()
-            var remaining: Seq.Element.SubSequence?
+            var regions: SMBUploadRegions<Seq.Element>?
             do {
                 while !Task.isCancelled {
                     var offered: Offer
-                    if let bytes = remaining, let source = self {
-                        offered = source.offerPrefix(bytes, upTo: batchSize, remaining: &remaining)
+                    if let next = regions?.next(upTo: batchSize) {
+                        if regions?.remaining == 0 { regions = nil }
+                        guard let source = self else { return }
+                        offered = source.offer(next)
                     } else {
+                        regions = nil
                         guard let element = try await iterator.next(), let source = self else { break }
-                        if let data = element as? Data { offered = source.offer(data) }
-                        else { offered = source.offerPrefix(element[...], upTo: batchSize, remaining: &remaining) }
+                        if let data = element as? Data {
+                            offered = source.offer(data)
+                        } else if element.count <= batchSize {
+                            offered = source.offer(element.contiguousSnapshot())
+                        } else {
+                            regions = SMBUploadRegions(element)
+                            continue
+                        }
                     }
                     if case let .waiting(chunk) = offered {
                         while self?.prefetchHasSpace(for: chunk.count) == false {

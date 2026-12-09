@@ -203,8 +203,11 @@ final class SMB2RegressionTests: XCTestCase {
         XCTAssertEqual(slice.contiguousSnapshot(), expected[123..<11_987])
 
         #if canImport(Darwin)
-        // Swift's Linux DispatchData overlay does not supply Sendable for AsyncStream.
         let sequence = AsyncStream { $0.yield(slice); $0.finish() }
+        #else
+        // The Linux DispatchData overlay lacks Sendable. Exercise one region spanning several writes.
+        let sequence = AsyncStream { $0.yield(Array(expected)[123..<11_987]); $0.finish() }
+        #endif
         let source = SMBUploadSource(stream: sequence)
         source.open(batchSize: 4096)
         defer { source.close() }
@@ -217,7 +220,6 @@ final class SMB2RegressionTests: XCTestCase {
             received.append(batch)
         }
         XCTAssertEqual(received, expected[123..<11_987])
-        #endif
     }
 
     func testUploadBatchesTinyElementsWithoutChangingTheirBytes() {
