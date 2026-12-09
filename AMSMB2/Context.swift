@@ -23,13 +23,14 @@ extension FileDescriptor {
 /// Provides synchronous operation on SMB2
 final class SMB2Client: CustomReflectable, @unchecked Sendable {
     private var context: UnsafeMutablePointer<smb2_context>?
-    private let _context_lock = NSRecursiveLock()
+    private let owner = DispatchQueue(label: "AMSMB2.context")
+    private let ownerKey = DispatchSpecificKey<Void>()
+    private let interrupt: SMBPollInterrupt
 
     /// True only while `smb2_service()` itself is on the stack, so callbacks
     /// it fires can be told apart from callbacks fired during the teardown
     /// inside `service()` (which only carry placeholder statuses). Accessed
-    /// on the service thread only; every operation holds the context lock
-    /// for its full duration.
+    /// exclusively on the context owner.
     private var isServicing = false
 
     final class Timeout: @unchecked Sendable {
@@ -72,13 +73,21 @@ final class SMB2Client: CustomReflectable, @unchecked Sendable {
             if lock.withLock({ handlers == nil }) { throw POSIXError(.ECANCELED) }
         }
 
-        func withHandler(for id: ObjectIdentifier, onCancel: @escaping @Sendable () -> Void,
-                         perform: () throws -> Void) throws {
+        func register(_ id: ObjectIdentifier, onCancel: @escaping @Sendable () -> Void) throws {
             try lock.withLock {
                 guard handlers != nil else { throw POSIXError(.ECANCELED) }
                 handlers?[id] = onCancel
             }
-            defer { _ = lock.withLock { handlers?.removeValue(forKey: id) } }
+        }
+
+        func unregister(_ id: ObjectIdentifier) {
+            _ = lock.withLock { handlers?.removeValue(forKey: id) }
+        }
+
+        func withHandler(for id: ObjectIdentifier, onCancel: @escaping @Sendable () -> Void,
+                         perform: () throws -> Void) throws {
+            try register(id, onCancel: onCancel)
+            defer { unregister(id) }
             try perform()
         }
     }
@@ -89,6 +98,9 @@ final class SMB2Client: CustomReflectable, @unchecked Sendable {
     init(timeout: Timeout = Timeout(), cancellation: Cancellation = Cancellation()) throws {
         self.configuredTimeout = timeout
         self.cancellation = cancellation
+        interrupt = try SMBPollInterrupt()
+        owner.setSpecific(key: ownerKey, value: ())
+        try cancellation.register(ObjectIdentifier(interrupt)) { [interrupt] in interrupt.signal() }
         self.context = try smb2_init_context().unwrap()
     }
 
@@ -96,15 +108,17 @@ final class SMB2Client: CustomReflectable, @unchecked Sendable {
         // No network I/O here: a graceful disconnect can block up to the
         // full timeout on whatever thread drops the last reference. Any
         // open handles are freed by the destroy sweep.
+        cancellation.unregister(ObjectIdentifier(interrupt))
         destroyContext()
     }
 
     func destroyContext() {
-        _context_lock.lock()
-        defer { _context_lock.unlock() }
-        guard let context else { return }
-        self.context = nil
-        smb2_destroy_context(context)
+        interrupt.signal()
+        onOwner {
+            guard let context else { return }
+            self.context = nil
+            smb2_destroy_context(context)
+        }
     }
 
     func withThreadSafeContext<R>(_ handler: (UnsafeMutablePointer<smb2_context>) throws -> R)
@@ -119,29 +133,32 @@ final class SMB2Client: CustomReflectable, @unchecked Sendable {
     }
 
     func withLockedContext<R>(_ handler: (UnsafeMutablePointer<smb2_context>?) throws -> R) rethrows -> R {
-        _context_lock.lock()
-        defer { _context_lock.unlock() }
-        return try handler(context)
+        try onOwner { try handler(context) }
+    }
+
+    private func onOwner<R>(_ body: () throws -> R) rethrows -> R {
+        if DispatchQueue.getSpecific(key: ownerKey) != nil { return try body() }
+        return try owner.sync(execute: body)
     }
 
     public var customMirror: Mirror {
-        _context_lock.lock()
-        defer { _context_lock.unlock() }
-        var c: [(label: String?, value: Any)] = []
-        if context != nil {
-            // server is NULL between context creation and connect.
-            c.append((label: "server", value: server ?? ""))
-            c.append((label: "securityMode", value: securityMode))
-            c.append((label: "authentication", value: authentication))
-            clientGuid.map { c.append((label: "clientGuid", value: $0)) }
-            c.append((label: "user", value: user))
-            c.append((label: "version", value: version))
-        }
-        c.append((label: "isConnected", value: isActive))
-        c.append((label: "timeout", value: timeout))
+        onOwner {
+            var c: [(label: String?, value: Any)] = []
+            if context != nil {
+                // server is NULL between context creation and connect.
+                c.append((label: "server", value: server ?? ""))
+                c.append((label: "securityMode", value: securityMode))
+                c.append((label: "authentication", value: authentication))
+                clientGuid.map { c.append((label: "clientGuid", value: $0)) }
+                c.append((label: "user", value: user))
+                c.append((label: "version", value: version))
+            }
+            c.append((label: "isConnected", value: isActive))
+            c.append((label: "timeout", value: timeout))
 
-        let m = Mirror(self, children: c, displayStyle: .class)
-        return m
+            let m = Mirror(self, children: c, displayStyle: .class)
+            return m
+        }
     }
 }
 
@@ -562,7 +579,7 @@ extension SMB2Client {
 // MARK: Async operation handler
 
 extension SMB2Client {
-    private class CBData {
+    private final class Reply {
         var result: Int32 = .init(NTStatus.success.rawValue)
         var isFinished: Bool = false
         var dataHandler: ((UnsafeMutableRawPointer?) -> Void)?
@@ -573,9 +590,6 @@ extension SMB2Client {
         /// error). Callbacks fired during teardown inside `service()` only
         /// carry placeholder statuses.
         var completedDuringService = false
-        var status: NTStatus {
-            NTStatus(rawValue: result)
-        }
 
         func finish(status: Int32, commandData: UnsafeMutableRawPointer?) {
             let ntStatus = NTStatus(rawValue: status)
@@ -614,7 +628,7 @@ extension SMB2Client {
         private var failed: [Int32: Int16] = [:]
         private var nextAttempt: TimeInterval?
 
-        mutating func next(context: UnsafeMutablePointer<smb2_context>, milliseconds: Int32) throws -> pollfd? {
+        mutating func next(context: UnsafeMutablePointer<smb2_context>, milliseconds: Int32, interrupt: Int32) throws -> pollfd? {
             var count = 0
             var delay: Int32 = -1
             guard let fds = smb2_get_fds(context, &count, &delay), count > 0 else {
@@ -636,9 +650,12 @@ extension SMB2Client {
             } else {
                 nextAttempt = nil
             }
+            sockets.append(pollfd(fd: interrupt, events: Int16(POLLIN), revents: 0))
             let result = sockets.withUnsafeMutableBufferPointer {
                 poll($0.baseAddress, .init($0.count), wait)
             }
+            let interrupted = sockets.removeLast()
+            if result > 0, interrupted.revents != 0 { throw POSIXError(.ECANCELED) }
             if result < 0 {
                 #if canImport(Darwin)
                 let error = Errno(rawValue: Darwin.errno)
@@ -678,7 +695,7 @@ extension SMB2Client {
         }
     }
 
-    private func wait_for_reply(_ cb: CBData, since start: TimeInterval?) throws {
+    private func wait_for_reply(_ cb: Reply, since start: TimeInterval?) throws {
         let startTime = start ?? ProcessInfo.processInfo.systemUptime
         var sockets = ReplyPoll()
         while !cb.isFinished {
@@ -691,7 +708,7 @@ extension SMB2Client {
                 guard remaining > 0 else { throw POSIXError(.ETIMEDOUT) }
                 pollMilliseconds = Int32(min(1000, (remaining * 1000).rounded(.up)))
             }
-            let event = try sockets.next(context: context, milliseconds: pollMilliseconds)
+            let event = try sockets.next(context: context, milliseconds: pollMilliseconds, interrupt: interrupt.readFD)
 
             // Complete queued PDUs while caller-owned buffers are still alive.
             // A PDU already receiving a partial reply is no longer in these queues;
@@ -734,23 +751,15 @@ extension SMB2Client {
 
     static let generic_handler: smb2_command_cb = { smb2, status, command_data, cbdata in
         guard let cbdata else { return }
-        let callbackData = Unmanaged<CBData>.fromOpaque(cbdata).takeRetainedValue()
+        let callbackData = Unmanaged<Reply>.fromOpaque(cbdata).takeUnretainedValue()
         callbackData.completedDuringService = callbackData.client?.isServicing ?? false
-        do {
-            guard try smb2.unwrap().pointee.fd >= 0 else {
-                // Connect-stage failures and context teardown close the socket before
-                // invoking us; record the status instead of swallowing it as success.
-                callbackData.result = status
-                callbackData.detachHandler()
-                callbackData.isFinished = true
-                return
-            }
-            callbackData.finish(status: status, commandData: command_data)
-        } catch {
+        guard let smb2, smb2.pointee.fd >= 0 else {
             callbackData.result = status
             callbackData.detachHandler()
             callbackData.isFinished = true
+            return
         }
+        callbackData.finish(status: status, commandData: command_data)
     }
 
     typealias ContextHandler<R> = (_ client: SMB2Client, _ dataPtr: UnsafeMutableRawPointer?)
@@ -759,28 +768,35 @@ extension SMB2Client {
         _ context: UnsafeMutablePointer<smb2_context>, _ dataPtr: UnsafeMutableRawPointer?
     ) throws -> R
 
-    private func abortRequest(_ cb: CBData, pointer: UnsafeMutableRawPointer) {
-        cb.detachHandler()
-        // Teardown closes the socket and aborts queued AND partially received PDUs.
-        // It must finish before the caller's read/write buffers leave scope.
-        destroyContext()
-        if !cb.isFinished {
-            // Teardown cannot call us again, even if setup never registered a callback.
-            Unmanaged<CBData>.fromOpaque(pointer).release()
-        }
-    }
-
-    /// The setup call failed synchronously: nothing of this request was
-    /// queued, so no teardown is needed — destroying the context here would
-    /// needlessly kill a live connection over e.g. an invalid argument.
-    private func cancelRequest(_ cb: CBData, pointer: UnsafeMutableRawPointer) {
-        cb.detachHandler()
-        if !cb.isFinished {
-            // Some setup failures (the C side's allocation-failure paths)
-            // fire the callback and *then* return a negative value; the
-            // callback already consumed the retain, so only drop it when
-            // the callback never ran.
-            Unmanaged<CBData>.fromOpaque(pointer).release()
+    /// A submission either fails synchronously or completes exactly once, possibly inline.
+    /// C borrows the reply from this scope. Destruction also runs on the owner and
+    /// finishes before returning any caller-owned input or output buffer.
+    private func exchange<Value>(
+        since start: TimeInterval?, checkBeforeSubmit: Bool,
+        decode: @escaping ContextHandler<Value>,
+        validate: (Int32) throws -> Void,
+        submit: UnsafeContextHandler<Int32>
+    ) throws -> (Int32, Value) {
+        try withThreadSafeContext { context in
+            try cancellation.check()
+            if checkBeforeSubmit, let start { try checkDeadline(since: start) }
+            smb2_set_timeout(context, Int32(timeout))
+            let reply = Reply()
+            reply.client = self
+            var decoded: Result<Value, any Error>?
+            reply.dataHandler = { data in decoded = Result { try decode(self, data) } }
+            defer { withExtendedLifetime(reply) {} }
+            let submission = try submit(context, Unmanaged.passUnretained(reply).toOpaque())
+            try POSIXError.throwIfError(submission, description: errorString)
+            do {
+                try wait_for_reply(reply, since: start)
+            } catch {
+                reply.detachHandler()
+                destroyContext()
+                throw error
+            }
+            try validate(reply.result)
+            return try (reply.result, decoded.unwrap().get())
         }
     }
 
@@ -797,54 +813,17 @@ extension SMB2Client {
     )
         throws -> (result: Int32, data: DataType)
     {
-        try withThreadSafeContext { context -> (Int32, DataType) in
-            try cancellation.check()
-            smb2_set_timeout(context, Int32(timeout))
-            let cb = CBData()
-            cb.client = self
-            let cbPtr = Unmanaged.passRetained(cb).toOpaque()
-            var resultData: DataType?
-            var dataHandlerError: (any Error)?
-            cb.dataHandler = { ptr in
-                do {
-                    resultData = try dataHandler(self, ptr)
-                } catch {
-                    dataHandlerError = error
-                }
-            }
-
-            let result: Int32
-            do {
-                result = try handler(context, cbPtr)
-                try POSIXError.throwIfError(result, description: errorString)
-            } catch {
-                // Nothing was queued on our behalf; keep the connection.
-                cancelRequest(cb, pointer: cbPtr)
-                throw error
-            }
-
-            do {
-                try wait_for_reply(cb, since: start)
-            } catch {
-                abortRequest(cb, pointer: cbPtr)
-                throw error
-            }
-            let cbResult = cb.result
-
-            // PDU timeout, teardown and fd-guard callbacks deliver raw NT statuses, while
-            // libsmb2's internal callbacks deliver small negative errnos (bit pattern
-            // 0xFFFF_FFxx). Map NT-shaped results via NTStatus so e.g. IO_TIMEOUT surfaces
-            // as ETIMEDOUT with its NT token instead of degrading to a meaningless ECANCELED.
-            if cbResult < 0, UInt32(bitPattern: cbResult) < 0xFFFF_0000 {
-                let status = NTStatus(rawValue: cbResult)
+        try exchange(since: start, checkBeforeSubmit: false, decode: dataHandler, validate: { result in
+            // High-level callbacks return byte counts or -errno. Native teardown
+            // and PDU timeouts can pass through an untranslated NT status.
+            if result < 0, UInt32(bitPattern: result) < 0xFFFF_0000 {
+                let status = NTStatus(rawValue: result)
                 if status.severity != .success {
-                    throw POSIXError(status.errno, description: String(describing: status))
+                    throw POSIXError(status.errno, description: status.description)
                 }
             }
-            try POSIXError.throwIfError(cbResult, description: errorString)
-            if let error = dataHandlerError { throw error }
-            return try (cbResult, resultData.unwrap())
-        }
+            try POSIXError.throwIfError(result, description: errorString)
+        }, submit: handler)
     }
 
     @discardableResult
@@ -862,45 +841,12 @@ extension SMB2Client {
     )
         throws -> (status: UInt32, data: DataType)
     {
-        try withThreadSafeContext { context -> (UInt32, DataType) in
-            try cancellation.check()
-            // A directory operation may have spent its entire budget waiting
-            // for this lock. Nothing has been queued on its behalf yet.
-            if let start { try checkDeadline(since: start) }
-            smb2_set_timeout(context, Int32(timeout))
-            let cb = CBData()
-            cb.client = self
-            let cbPtr = Unmanaged.passRetained(cb).toOpaque()
-            var resultData: DataType?
-            var dataHandlerError: (any Error)?
-            cb.dataHandler = { ptr in
-                do {
-                    resultData = try dataHandler(self, ptr)
-                } catch {
-                    dataHandlerError = error
-                }
-            }
-
-            do {
-                let pdu = try handler(context, cbPtr).unwrap()
-                let result = smb2_queue_pdu_checked(context, pdu)
-                try POSIXError.throwIfError(result, description: errorString)
-            } catch {
-                // Nothing was queued on our behalf; keep the connection.
-                cancelRequest(cb, pointer: cbPtr)
-                throw error
-            }
-            do {
-                try wait_for_reply(cb, since: start)
-            } catch {
-                abortRequest(cb, pointer: cbPtr)
-                throw error
-            }
-
-            try cb.status.throwIfError()
-            if let error = dataHandlerError { throw error }
-            return try (cb.status.rawValue, resultData.unwrap())
+        let (status, data) = try exchange(since: start, checkBeforeSubmit: true, decode: dataHandler,
+                                          validate: { try NTStatus(rawValue: $0).throwIfError() }) { context, pointer in
+            let pdu = try handler(context, pointer).unwrap()
+            return smb2_queue_pdu_checked(context, pdu)
         }
+        return (UInt32(bitPattern: status), data)
     }
 }
 

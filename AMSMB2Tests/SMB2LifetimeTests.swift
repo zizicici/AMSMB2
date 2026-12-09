@@ -16,6 +16,40 @@ import FoundationNetworking
 @testable import AMSMB2
 
 final class SMB2LifetimeTests: XCTestCase {
+    func testInlineCallbackAndSubmissionRejectionKeepTheContextUsable() throws {
+        let (client, peer) = try makeClient()
+        defer { client.destroyContext(); _ = close(peer) }
+        XCTAssertThrowsError(try client.async_await { context, pointer in
+            SMB2Client.generic_handler(context, -EINVAL, nil, pointer)
+            return -EINVAL
+        }) { XCTAssertEqual(($0 as? POSIXError)?.code, .EINVAL) }
+        XCTAssertThrowsError(try client.async_await { _, _ in -ENOMEM }) {
+            XCTAssertEqual(($0 as? POSIXError)?.code, .ENOMEM)
+        }
+        let result = try client.async_await { context, pointer in
+            SMB2Client.generic_handler(context, 7, nil, pointer)
+            return 0
+        }
+        XCTAssertEqual(result, 7)
+        XCTAssertTrue(client.isActive)
+    }
+
+    func testDestroyWakesPendingEchoWithoutANetworkDeadline() throws {
+        let (client, peer) = try makeClient()
+        defer { _ = close(peer) }
+        client.timeout = 0
+        let finished = expectation(description: "interrupted echo")
+        DispatchQueue.global().async {
+            defer { finished.fulfill() }
+            do { try client.echo(); XCTFail("Echo unexpectedly succeeded") }
+            catch { XCTAssertEqual((error as? POSIXError)?.code, .ECANCELED) }
+        }
+        _ = try receivePacket(peer)
+        let closed = expectation(description: "owner released the transport")
+        DispatchQueue.global().async { client.destroyContext(); closed.fulfill() }
+        wait(for: [closed, finished], timeout: 2)
+    }
+
     func testOpenAccessMatchesReadListAndTruncateOperations() throws {
         let (client, peer) = try makeClient()
         let finished = expectation(description: "checked requested access")
