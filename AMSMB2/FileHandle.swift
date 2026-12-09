@@ -75,7 +75,7 @@ extension FileDescriptor.OpenOptions {
 }
 
 final class SMB2FileHandle: @unchecked Sendable {
-    private var client: SMB2Client
+    private let client: SMB2Client
     private var handle: smb2fh?
 
     convenience init(forReadingAtPath path: String, includingAttributes: Bool = true, on client: SMB2Client) throws {
@@ -205,8 +205,11 @@ final class SMB2FileHandle: @unchecked Sendable {
                 return
             }
             do {
-                _ = try client.async_await(since: start) { context, cbPtr in
-                    smb2_close_async(context, handle, SMB2Client.generic_handler, cbPtr)
+                // Task cancellation stops new work. An already-open handle still owns a CLOSE.
+                _ = try SMBTaskOperation.$current.withValue(nil) {
+                    try client.async_await(since: start) { context, cbPtr in
+                        smb2_close_async(context, handle, SMB2Client.generic_handler, cbPtr)
+                    }
                 }
             } catch {
                 // A rejected or unconfirmed CLOSE must not leave a live session holding the file.

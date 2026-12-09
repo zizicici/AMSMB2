@@ -50,6 +50,39 @@ final class SMB2LifetimeTests: XCTestCase {
         wait(for: [closed, finished], timeout: 2)
     }
 
+    func testCancellingAQueuedMutationPreservesTheSubmittedRequest() async throws {
+        let (client, peer) = try makeClient()
+        defer { client.destroyContext(); _ = close(peer) }
+        let session = SMBSession(lifetime: .init(client: client, share: "test", encrypted: false),
+                                 queue: DispatchQueue(label: "test.requests", attributes: .concurrent))
+        let first = Task { try await session.echo() }
+        let echo = try receivePacket(peer)
+        let cancelled = expectation(description: "unsubmitted operation cancelled before ECHO reply")
+        let queued = expectation(description: "mutation admitted")
+        let mutation = Task {
+            do {
+                try await SMBTaskOperation.run { finish in
+                    session.createDirectory(atPath: "cancelled", completionHandler: finish)
+                    queued.fulfill()
+                }
+                XCTFail("Mutation succeeded")
+            }
+            catch { XCTAssertTrue(error is CancellationError) }
+            cancelled.fulfill()
+        }
+        await fulfillment(of: [queued], timeout: 1)
+        first.cancel()
+        mutation.cancel()
+        await fulfillment(of: [cancelled], timeout: 1)
+        let reply = response(for: echo) + Data([4, 0, 0, 0])
+        var length = UInt32(reply.count).bigEndian
+        try sendAll(peer, withUnsafeBytes(of: &length) { Data($0) } + reply)
+        try await first.value
+        XCTAssertTrue(client.isActive)
+        var event = pollfd(fd: peer, events: Int16(POLLIN), revents: 0)
+        XCTAssertEqual(poll(&event, 1, 0), 0)
+    }
+
     func testOpenAccessMatchesReadListAndTruncateOperations() throws {
         let (client, peer) = try makeClient()
         let finished = expectation(description: "checked requested access")
@@ -396,29 +429,12 @@ final class SMB2LifetimeTests: XCTestCase {
             DispatchQueue.concurrentPerform(iterations: 6) { worker in
                 for iteration in 0..<500 {
                     if worker.isMultiple(of: 2) {
-                        client.user = "user-\(iteration)"
-                        client.domain = "domain-\(iteration)"
-                        client.workstation = "host-\(iteration)"
-                        client.password = "password-\(iteration)"
-                        client.passthrough = false
+                        try? client.configure(domain: "domain-\(iteration)", workstation: "host", user: "test",
+                                              password: nil, encrypted: false)
                     } else {
-                        _ = client.user
-                        _ = client.domain
-                        _ = client.workstation
-                        _ = client.password
-                        _ = client.server
-                        _ = client.share
+                        _ = client.isActive
                         _ = client.timeout
-                        _ = client.securityMode
-                        _ = client.authentication
-                        _ = client.clientGuid
-                        _ = client.seal
-                        _ = client.passthrough
-                        _ = client.opaque
-                        _ = client.version
                         _ = client.errorString
-                        _ = client.ntError
-                        _ = client.customMirror
                     }
                 }
             }

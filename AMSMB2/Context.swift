@@ -21,7 +21,7 @@ extension FileDescriptor {
 }
 
 /// Provides synchronous operation on SMB2
-final class SMB2Client: CustomReflectable, @unchecked Sendable {
+final class SMB2Client: @unchecked Sendable {
     private var context: UnsafeMutablePointer<smb2_context>?
     private let owner = DispatchQueue(label: "AMSMB2.context")
     private let ownerKey = DispatchSpecificKey<Void>()
@@ -123,7 +123,11 @@ final class SMB2Client: CustomReflectable, @unchecked Sendable {
         interrupt = try SMBPollInterrupt()
         owner.setSpecific(key: ownerKey, value: ())
         self.context = try smb2_init_context().unwrap()
-        try cancellation.registerTransport(self)
+        do { try cancellation.registerTransport(self) }
+        catch {
+            destroyContext()
+            throw error
+        }
     }
 
     deinit {
@@ -137,6 +141,7 @@ final class SMB2Client: CustomReflectable, @unchecked Sendable {
     func destroyContext() {
         interrupt.signal()
         onOwner {
+            interrupt.finish()
             guard let context else { return }
             self.context = nil
             smb2_destroy_context(context)
@@ -160,44 +165,16 @@ final class SMB2Client: CustomReflectable, @unchecked Sendable {
 
     private func onOwner<R>(_ body: () throws -> R) rethrows -> R {
         if DispatchQueue.getSpecific(key: ownerKey) != nil { return try body() }
-        return try owner.sync(execute: body)
+        let task = SMBTaskOperation.current
+        return try owner.sync { try SMBTaskOperation.$current.withValue(task, operation: body) }
     }
 
-    public var customMirror: Mirror {
-        onOwner {
-            var c: [(label: String?, value: Any)] = []
-            if context != nil {
-                // server is NULL between context creation and connect.
-                c.append((label: "server", value: server ?? ""))
-                c.append((label: "securityMode", value: securityMode))
-                c.append((label: "authentication", value: authentication))
-                clientGuid.map { c.append((label: "clientGuid", value: $0)) }
-                c.append((label: "user", value: user))
-                c.append((label: "version", value: version))
-            }
-            c.append((label: "isConnected", value: isActive))
-            c.append((label: "timeout", value: timeout))
-
-            let m = Mirror(self, children: c, displayStyle: .class)
-            return m
-        }
+    func enqueueNative(_ operation: @escaping @Sendable () -> Void) {
+        owner.async(execute: operation)
     }
 }
 
-// MARK: Setting manipulation
-
 extension SMB2Client {
-    var opaque: UnsafeMutableRawPointer? {
-        get {
-            try? withThreadSafeContext { smb2_get_opaque($0) }
-        }
-        set {
-            try? withThreadSafeContext { context in
-                smb2_set_opaque(context, newValue)
-            }
-        }
-    }
-    
     var isActive: Bool {
         // Client contexts no longer join libsmb2's server-only active-contexts list,
         // so liveness is just "context allocated and socket valid".
@@ -217,130 +194,27 @@ extension SMB2Client {
         return Int32(min(value.rounded(.up), TimeInterval(Int32.max)))
     }
     
-    var workstation: String {
-        get {
-            (try? withThreadSafeContext { smb2_get_workstation($0).map(String.init(cString:)) }) ?? ""
-        }
-        set {
-            try? withThreadSafeContext { context in
-                smb2_set_workstation(context, newValue)
-            }
-        }
-    }
-    
-    var domain: String {
-        get {
-            (try? withThreadSafeContext { smb2_get_domain($0).map(String.init(cString:)) }) ?? ""
-        }
-        set {
-            try? withThreadSafeContext { context in
-                smb2_set_domain(context, newValue)
-            }
-        }
-    }
-    
-    var user: String {
-        get {
-            (try? withThreadSafeContext { smb2_get_user($0).map(String.init(cString:)) }) ?? ""
-        }
-        set {
-            try? withThreadSafeContext { context in
-                smb2_set_user(context, newValue)
-            }
-        }
-    }
-    
-    var password: String? {
-        get {
-            try? withThreadSafeContext { $0.pointee.password.map(String.init(cString:)) }
-        }
-        set {
-            try? withThreadSafeContext { context in
-                smb2_set_password(context, newValue)
-            }
+    func configure(domain: String, workstation: String, user: String, password: String?, encrypted: Bool) throws {
+        try withThreadSafeContext { context in
+            smb2_set_security_mode(context, UInt16(SMB2_NEGOTIATE_SIGNING_ENABLED))
+            smb2_set_authentication(context, Int32(bitPattern: SMB2_SEC_NTLMSSP.rawValue))
+            // New contexts negotiate encryption automatically, including shares requiring it.
+            if encrypted { smb2_set_seal(context, 1) }
+            // Domain and user can reload NTLM_USER_FILE. Set even an empty domain
+            // to prevent a challenge from replacing it, then install the password last.
+            smb2_set_domain(context, domain)
+            smb2_set_workstation(context, workstation)
+            smb2_set_user(context, user)
+            smb2_set_password(context, password)
         }
     }
 
-    var securityMode: NegotiateSigning {
-        get {
-            (try? withThreadSafeContext { NegotiateSigning(rawValue: $0.pointee.security_mode) }) ?? []
-        }
-        set {
-            try? withThreadSafeContext { context in
-                smb2_set_security_mode(context, newValue.rawValue)
-            }
-        }
-    }
-
-    var seal: Bool {
-        get {
-            (try? withThreadSafeContext { $0.pointee.seal != 0 }) ?? false
-        }
-        set {
-            try? withThreadSafeContext { context in
-                smb2_set_seal(context, newValue ? 1 : 0)
-            }
-        }
-    }
-
-    var authentication: Security {
-        get {
-            (try? withThreadSafeContext { $0.pointee.sec }) ?? .undefined
-        }
-        set {
-            try? withThreadSafeContext { context in
-                smb2_set_authentication(context, .init(bitPattern: newValue.rawValue))
-            }
-        }
-    }
-
-    var clientGuid: UUID? {
-        try? withThreadSafeContext { context in
-            let guid = try smb2_get_client_guid(context).unwrap()
-            let uuid = UnsafeRawPointer(guid).assumingMemoryBound(to: uuid_t.self).pointee
-            return UUID(uuid: uuid)
-        }
-    }
-
-    var server: String? {
-        try? withThreadSafeContext { $0.pointee.server.map(String.init(cString:)) }
-    }
-
-    var share: String? {
-        try? withThreadSafeContext { $0.pointee.share.map(String.init(cString:)) }
-    }
-
-    var version: Version {
-        (try? withThreadSafeContext { Version(rawValue: UInt32(smb2_get_dialect($0))) }) ?? .any
-    }
-    
-    var passthrough: Bool {
-        get {
-            (try? withThreadSafeContext { context in
-                var result: CInt = 0
-                smb2_get_passthrough(context, &result)
-                return result != 0
-            }) ?? false
-        }
-        set {
-            try? withThreadSafeContext { smb2_set_passthrough($0, newValue ? 1 : 0) }
-        }
-    }
-    
     var fileDescriptor: FileDescriptor {
         (try? withThreadSafeContext { .init(rawValue: smb2_get_fd($0)) }) ?? .invalid
     }
 
     var errorString: String? {
         try? withThreadSafeContext { smb2_get_error($0).map(String.init(cString:)) }
-    }
-    
-    var ntError: NTStatus {
-        (try? withThreadSafeContext { .init(rawValue: smb2_get_nterror($0)) }) ?? .success
-    }
-    
-    var errno: Errno {
-        ntError.errno
     }
     
     private func service(_ event: pollfd) throws {
@@ -717,9 +591,10 @@ extension SMB2Client {
         }
     }
 
-    private func wait_for_reply(_ cb: Reply, since start: TimeInterval?) throws {
+    private func waitForReply(_ cb: Reply, since start: TimeInterval?, nativeTimeout: Int32) throws {
         let startTime = start ?? ProcessInfo.processInfo.systemUptime
         var sockets = ReplyPoll()
+        var armedTimeout = nativeTimeout
         while !cb.isFinished {
             try cancellation.check()
             let context = try self.context.unwrap()
@@ -738,10 +613,11 @@ extension SMB2Client {
             let interval = timeout
             // Native PDU deadlines are fixed at submission. After a live change,
             // use the Swift deadline for this exchange and rearm C on the next one.
-            if context.pointee.timeout != Int32(interval) {
+            if armedTimeout != 0, armedTimeout != Int32(interval) {
+                armedTimeout = 0
                 smb2_set_timeout(context, 0)
             }
-            if context.pointee.timeout > 0 {
+            if armedTimeout > 0 {
                 smb2_timeout_pdus(context)
             }
             if cb.isFinished {
@@ -802,16 +678,18 @@ extension SMB2Client {
         try withThreadSafeContext { context in
             try cancellation.check()
             if checkBeforeSubmit, let start { try checkDeadline(since: start) }
-            smb2_set_timeout(context, Int32(timeout))
+            let nativeTimeout = Int32(timeout)
+            smb2_set_timeout(context, nativeTimeout)
             let reply = Reply()
             reply.client = self
             var decoded: Result<Value, any Error>?
             reply.dataHandler = { data in decoded = Result { try decode(self, data) } }
             defer { withExtendedLifetime(reply) {} }
+            try SMBTaskOperation.current?.submitting()
             let submission = try submit(context, Unmanaged.passUnretained(reply).toOpaque())
             try POSIXError.throwIfError(submission, description: errorString)
             do {
-                try wait_for_reply(reply, since: start)
+                try waitForReply(reply, since: start, nativeTimeout: nativeTimeout)
             } catch {
                 reply.detachHandler()
                 destroyContext()
@@ -870,25 +748,6 @@ extension SMB2Client {
         }
         return (UInt32(bitPattern: status), data)
     }
-}
-
-extension SMB2Client {
-    struct NegotiateSigning: OptionSet, Sendable, CustomStringConvertible {
-        var rawValue: UInt16
-        
-        var description: String {
-            var result: [String] = []
-            if contains(.enabled) { result.append("Enabled") }
-            if contains(.required) { result.append("Required") }
-            return result.joined(separator: ", ")
-        }
-        
-        static let enabled = NegotiateSigning(rawValue: SMB2_NEGOTIATE_SIGNING_ENABLED)
-        static let required = NegotiateSigning(rawValue: SMB2_NEGOTIATE_SIGNING_REQUIRED)
-    }
-
-    typealias Version = smb2_negotiate_version
-    typealias Security = smb2_sec
 }
 
 extension SMB2.smb2_negotiate_version: Swift.Hashable, Swift.CustomStringConvertible {

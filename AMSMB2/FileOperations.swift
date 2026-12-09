@@ -42,31 +42,38 @@ public class SMB2FileOperations: NSObject, @unchecked Sendable {
     }
 
     private func with(
-        completionHandler: SimpleCompletionHandler,
+        onNativeOwner: Bool = false, completionHandler: SimpleCompletionHandler,
         handler: @Sendable @escaping (_ client: SMB2Client) throws -> Void
     ) {
-        with(completionHandler: Self.simpleResult(completionHandler), handler: handler)
+        with(onNativeOwner: onNativeOwner, completionHandler: Self.simpleResult(completionHandler), handler: handler)
     }
 
-    private func with<T>(
-        completionHandler: @Sendable @escaping (Result<T, any Error>) -> Void,
+    private func with<T: Sendable>(
+        onNativeOwner: Bool = false, completionHandler: @Sendable @escaping (Result<T, any Error>) -> Void,
         handler: @Sendable @escaping (_ client: SMB2Client) throws -> T
     ) {
-        let admission = Result {
-            guard let session = selectedSession() else { throw POSIXError(.ENOTCONN) }
-            try session.begin()
-            return session
+        let task = SMBTaskOperation.current
+        let session: SMBSessionLifetime
+        do {
+            try task?.check()
+            guard let selected = selectedSession() else { throw POSIXError(.ENOTCONN) }
+            try selected.begin()
+            session = selected
+        } catch {
+            q.async { completionHandler(.failure(error)) }
+            return
         }
-        q.async {
-            let result = admission.flatMap { session in
-                defer { session.operations.leave() }
-                return Result {
-                    guard session.client.isActive else { throw POSIXError(.ENOTCONN) }
-                    return try handler(session.client)
-                }
+        let execute: @Sendable () -> Void = { [q] in
+            let result = Result {
+                try task?.check()
+                guard session.client.isActive else { throw POSIXError(.ENOTCONN) }
+                return try SMBTaskOperation.$current.withValue(task) { try handler(session.client) }
             }
-            completionHandler(result)
+            session.operations.leave()
+            q.async { completionHandler(result) }
         }
+        if onNativeOwner { session.client.enqueueNative(execute) }
+        else { q.async(execute: execute) }
     }
 
     /**
@@ -75,15 +82,15 @@ public class SMB2FileOperations: NSObject, @unchecked Sendable {
      - Parameter completionHandler: closure will be run after echoing server is completed.
      */
     open func echo(completionHandler: SimpleCompletionHandler) {
-        with(completionHandler: completionHandler) { client in
+        with(onNativeOwner: true, completionHandler: completionHandler) { client in
             try client.echo()
         }
     }
 
     /// Sends echo to server. Use it to prevent timeout or check connectivity.
     open func echo() async throws {
-        try await withCheckedThrowingContinuation { continuation in
-            echo(completionHandler: asyncHandler(continuation))
+        try await SMBTaskOperation.run { completion in
+            echo(completionHandler: completion)
         }
     }
 
@@ -122,9 +129,9 @@ public class SMB2FileOperations: NSObject, @unchecked Sendable {
     open func contentsOfDirectory(atPath path: String, recursive: Bool = false) async throws
         -> [[URLResourceKey: Any]]
     {
-        try await withCheckedThrowingContinuation { continuation in
+        try await SMBTaskOperation.run { completion in
             contentsOfDirectory(
-                atPath: path, recursive: recursive, completionHandler: asyncHandler(continuation)
+                atPath: path, recursive: recursive, completionHandler: completion
             )
         }
     }
@@ -142,7 +149,7 @@ public class SMB2FileOperations: NSObject, @unchecked Sendable {
         forPath path: String,
         completionHandler: @Sendable @escaping (_ result: Result<[FileAttributeKey: any Sendable], any Error>) -> Void
     ) {
-        with(completionHandler: completionHandler) { client in
+        with(onNativeOwner: true, completionHandler: completionHandler) { client in
             // This exactly matches implementation of Swift Foundation.
             let stat = try client.statvfs(path)
             var result = [FileAttributeKey: any Sendable]()
@@ -173,8 +180,8 @@ public class SMB2FileOperations: NSObject, @unchecked Sendable {
            See _File-System Attribute Keys_ for a description of the keys available in the dictionary.
      */
     open func attributesOfFileSystem(forPath path: String) async throws -> [FileAttributeKey: Any] {
-        try await withCheckedThrowingContinuation { continuation in
-            attributesOfFileSystem(forPath: path, completionHandler: asyncHandler(continuation))
+        try await SMBTaskOperation.run { completion in
+            attributesOfFileSystem(forPath: path, completionHandler: completion)
         }
     }
 
@@ -190,7 +197,7 @@ public class SMB2FileOperations: NSObject, @unchecked Sendable {
         atPath path: String,
         completionHandler: @Sendable @escaping (_ result: Result<[URLResourceKey: any Sendable], any Error>) -> Void
     ) {
-        with(completionHandler: completionHandler) { client in
+        with(onNativeOwner: true, completionHandler: completionHandler) { client in
             let stat = try client.statWithLinkFallback(path)
             var result = [URLResourceKey: any Sendable]()
             let fullPath = path.trimmedPath
@@ -210,8 +217,8 @@ public class SMB2FileOperations: NSObject, @unchecked Sendable {
      - Returns: An dictionary with `URLResourceKey` as key which holds file's attributes.
      */
     open func attributesOfItem(atPath path: String) async throws -> [URLResourceKey: any Sendable] {
-        try await withCheckedThrowingContinuation { continuation in
-            attributesOfItem(atPath: path, completionHandler: asyncHandler(continuation))
+        try await SMBTaskOperation.run { completion in
+            attributesOfItem(atPath: path, completionHandler: completion)
         }
     }
 
@@ -279,7 +286,7 @@ public class SMB2FileOperations: NSObject, @unchecked Sendable {
             return
         }
 
-        with(completionHandler: completionHandler) { [times, flagUpdates] client in
+        with(onNativeOwner: true, completionHandler: completionHandler) { [times, flagUpdates] client in
             // Attribute-only access: no data read or write, so servers allow
             // this on files the caller can neither read nor write — which is
             // what makes clearing a readonly/immutable flag possible at all.
@@ -333,8 +340,8 @@ public class SMB2FileOperations: NSObject, @unchecked Sendable {
      attribute writer on another connection can interleave and lose its update.
      */
     open func setAttributes(attributes: [URLResourceKey: Any], ofItemAtPath path: String) async throws {
-        try await withCheckedThrowingContinuation { continuation in
-            setAttributes(attributes: attributes, ofItemAtPath: path, completionHandler: asyncHandler(continuation))
+        try await SMBTaskOperation.run { completion in
+            setAttributes(attributes: attributes, ofItemAtPath: path, completionHandler: completion)
         }
     }
 
@@ -350,7 +357,7 @@ public class SMB2FileOperations: NSObject, @unchecked Sendable {
         atPath path: String, withDestinationPath destination: String,
         completionHandler: SimpleCompletionHandler
     ) {
-        with(completionHandler: completionHandler) { client in
+        with(onNativeOwner: true, completionHandler: completionHandler) { client in
             try client.symlink(path, to: destination)
         }
     }
@@ -363,8 +370,8 @@ public class SMB2FileOperations: NSObject, @unchecked Sendable {
        - destination:  Item that symbolic link will point to.
      */
     func createSymbolicLink(atPath path: String, withDestinationPath destination: String) async throws {
-        try await withCheckedThrowingContinuation { continuation in
-            createSymbolicLink(atPath: path, withDestinationPath: destination, completionHandler: asyncHandler(continuation))
+        try await SMBTaskOperation.run { completion in
+            createSymbolicLink(atPath: path, withDestinationPath: destination, completionHandler: completion)
         }
     }
 
@@ -381,7 +388,7 @@ public class SMB2FileOperations: NSObject, @unchecked Sendable {
         atPath path: String,
         completionHandler: @Sendable @escaping (_ result: Result<String, any Error>) -> Void
     ) {
-        with(completionHandler: completionHandler) { client in
+        with(onNativeOwner: true, completionHandler: completionHandler) { client in
             try client.readlink(path)
         }
     }
@@ -395,8 +402,8 @@ public class SMB2FileOperations: NSObject, @unchecked Sendable {
                  If the symbolic link is specified as a relative path, that relative path is returned.
      */
     open func destinationOfSymbolicLink(atPath path: String) async throws -> String {
-        try await withCheckedThrowingContinuation { continuation in
-            destinationOfSymbolicLink(atPath: path, completionHandler: asyncHandler(continuation))
+        try await SMBTaskOperation.run { completion in
+            destinationOfSymbolicLink(atPath: path, completionHandler: completion)
         }
     }
 
@@ -408,7 +415,7 @@ public class SMB2FileOperations: NSObject, @unchecked Sendable {
        - completionHandler: closure will be run after operation is completed.
      */
     open func createDirectory(atPath path: String, completionHandler: SimpleCompletionHandler) {
-        with(completionHandler: completionHandler) { client in
+        with(onNativeOwner: true, completionHandler: completionHandler) { client in
             try client.mkdir(path)
         }
     }
@@ -420,8 +427,8 @@ public class SMB2FileOperations: NSObject, @unchecked Sendable {
        - atPath: path of new directory to be created.
      */
     open func createDirectory(atPath path: String) async throws {
-        try await withCheckedThrowingContinuation { continuation in
-            createDirectory(atPath: path, completionHandler: asyncHandler(continuation))
+        try await SMBTaskOperation.run { completion in
+            createDirectory(atPath: path, completionHandler: completion)
         }
     }
 
@@ -450,9 +457,9 @@ public class SMB2FileOperations: NSObject, @unchecked Sendable {
      - Returns: closure will be run after operation is completed.
      */
     open func removeDirectory(atPath path: String, recursive: Bool) async throws {
-        try await withCheckedThrowingContinuation { continuation in
+        try await SMBTaskOperation.run { completion in
             removeDirectory(
-                atPath: path, recursive: recursive, completionHandler: asyncHandler(continuation)
+                atPath: path, recursive: recursive, completionHandler: completion
             )
         }
     }
@@ -465,7 +472,7 @@ public class SMB2FileOperations: NSObject, @unchecked Sendable {
        - completionHandler: closure will be run after operation is completed.
      */
     open func removeFile(atPath path: String, completionHandler: SimpleCompletionHandler) {
-        with(completionHandler: completionHandler) { client in
+        with(onNativeOwner: true, completionHandler: completionHandler) { client in
             do {
                 try client.unlink(path)
             } catch POSIXError.ENOLINK {
@@ -482,8 +489,8 @@ public class SMB2FileOperations: NSObject, @unchecked Sendable {
        - atPath: path of file to be removed.
      */
     open func removeFile(atPath path: String) async throws {
-        try await withCheckedThrowingContinuation { continuation in
-            removeFile(atPath: path, completionHandler: asyncHandler(continuation))
+        try await SMBTaskOperation.run { completion in
+            removeFile(atPath: path, completionHandler: completion)
         }
     }
 
@@ -507,8 +514,8 @@ public class SMB2FileOperations: NSObject, @unchecked Sendable {
        - atPath: path of file or directory to be removed.
      */
     open func removeItem(atPath path: String) async throws {
-        try await withCheckedThrowingContinuation { continuation in
-            removeItem(atPath: path, completionHandler: asyncHandler(continuation))
+        try await SMBTaskOperation.run { completion in
+            removeItem(atPath: path, completionHandler: completion)
         }
     }
 
@@ -526,7 +533,7 @@ public class SMB2FileOperations: NSObject, @unchecked Sendable {
     open func truncateFile(
         atPath path: String, atOffset: UInt64, completionHandler: SimpleCompletionHandler
     ) {
-        with(completionHandler: completionHandler) { client in
+        with(onNativeOwner: true, completionHandler: completionHandler) { client in
             try client.resize(path, to: atOffset)
         }
     }
@@ -542,9 +549,9 @@ public class SMB2FileOperations: NSObject, @unchecked Sendable {
        - atOffset: final size of truncated file.
      */
     open func truncateFile(atPath path: String, atOffset: UInt64) async throws {
-        try await withCheckedThrowingContinuation { continuation in
+        try await SMBTaskOperation.run { completion in
             truncateFile(
-                atPath: path, atOffset: atOffset, completionHandler: asyncHandler(continuation)
+                atPath: path, atOffset: atOffset, completionHandler: completion
             )
         }
     }
@@ -560,7 +567,7 @@ public class SMB2FileOperations: NSObject, @unchecked Sendable {
     open func moveItem(
         atPath path: String, toPath: String, completionHandler: SimpleCompletionHandler
     ) {
-        with(completionHandler: completionHandler) { client in
+        with(onNativeOwner: true, completionHandler: completionHandler) { client in
             try client.rename(path, to: toPath)
         }
     }
@@ -573,8 +580,8 @@ public class SMB2FileOperations: NSObject, @unchecked Sendable {
        - toPath: new location of file.
      */
     open func moveItem(atPath path: String, toPath: String) async throws {
-        try await withCheckedThrowingContinuation { continuation in
-            moveItem(atPath: path, toPath: toPath, completionHandler: asyncHandler(continuation))
+        try await SMBTaskOperation.run { completion in
+            moveItem(atPath: path, toPath: toPath, completionHandler: completion)
         }
     }
 
@@ -635,10 +642,10 @@ public class SMB2FileOperations: NSObject, @unchecked Sendable {
     open func contents<R: RangeExpression>(
         atPath path: String, range: R? = Range<UInt64>?.none, progress: ReadProgressHandler = nil
     ) async throws -> Data where R.Bound: FixedWidthInteger {
-        try await withCheckedThrowingContinuation { continuation in
+        try await SMBTaskOperation.run { completion in
             contents(
                 atPath: path, range: range, progress: progress,
-                completionHandler: asyncHandler(continuation)
+                completionHandler: completion
             )
         }
     }
@@ -683,10 +690,10 @@ public class SMB2FileOperations: NSObject, @unchecked Sendable {
         atPath path: String, offset: Int64 = 0,
         fetchedData: @Sendable @escaping (_ offset: Int64, _ total: Int64, _ data: Data) -> Bool
     ) async throws {
-        try await withCheckedThrowingContinuation { continuation in
+        try await SMBTaskOperation.run { completion in
             contents(
                 atPath: path, offset: offset, fetchedData: fetchedData,
-                completionHandler: asyncHandler(continuation)
+                completionHandler: completion
             )
         }
     }
@@ -728,13 +735,13 @@ public class SMB2FileOperations: NSObject, @unchecked Sendable {
         return AsyncThrowingStream(unfolding: { () async throws -> Data? in
             // Separate iterators can pull the same stream. Keep the cursor on
             // one serial queue and leave the caller's cooperative thread free.
-            try await withCheckedThrowingContinuation { continuation in
+            try await SMBTaskOperation.run { (completion: @escaping @Sendable (Result<Data?, any Error>) -> Void) in
+                let task = SMBTaskOperation.current
                 reads.async {
-                    do {
-                        continuation.resume(returning: try cursor.nextChunk())
-                    } catch {
-                        continuation.resume(throwing: error)
-                    }
+                    completion(Result {
+                        try task?.check()
+                        return try SMBTaskOperation.$current.withValue(task) { try cursor.nextChunk() }
+                    })
                 }
             }
         })
@@ -785,10 +792,10 @@ public class SMB2FileOperations: NSObject, @unchecked Sendable {
     open func write<DataType: DataProtocol>(
         data: DataType, toPath path: String, progress: WriteProgressHandler
     ) async throws {
-        try await withCheckedThrowingContinuation { continuation in
+        try await SMBTaskOperation.run { completion in
             write(
                 data: data, toPath: path, progress: progress,
-                completionHandler: asyncHandler(continuation)
+                completionHandler: completion
             )
         }
     }
@@ -855,10 +862,10 @@ public class SMB2FileOperations: NSObject, @unchecked Sendable {
     open func append<DataType: DataProtocol>(
         data: DataType, toPath path: String, offset: Int64, progress: WriteProgressHandler
     ) async throws {
-        try await withCheckedThrowingContinuation { continuation in
+        try await SMBTaskOperation.run { completion in
             append(
                 data: data, toPath: path, offset: offset, progress: progress,
-                completionHandler: asyncHandler(continuation)
+                completionHandler: completion
             )
         }
     }
@@ -944,9 +951,9 @@ public class SMB2FileOperations: NSObject, @unchecked Sendable {
         try Task.checkCancellation()
         let input = SMBUploadSource(stream: stream)
         try await withTaskCancellationHandler { @Sendable [self] in
-            try await withCheckedThrowingContinuation { continuation in
+            try await SMBTaskOperation.run { completion in
                 upload(input, toPath: path, chunkSize: 0, progress: progress,
-                       completionHandler: asyncHandler(continuation))
+                       completionHandler: completion)
             }
         } onCancel: {
             input.cancel()
@@ -1034,10 +1041,10 @@ public class SMB2FileOperations: NSObject, @unchecked Sendable {
     open func copyItem(
         atPath path: String, toPath: String, recursive: Bool, progress: ReadProgressHandler
     ) async throws {
-        try await withCheckedThrowingContinuation { continuation in
+        try await SMBTaskOperation.run { completion in
             copyItem(
                 atPath: path, toPath: toPath, recursive: recursive, progress: progress,
-                completionHandler: asyncHandler(continuation)
+                completionHandler: completion
             )
         }
     }
@@ -1135,10 +1142,10 @@ public class SMB2FileOperations: NSObject, @unchecked Sendable {
     open func uploadItem(
         at url: URL, toPath: String, progress: WriteProgressHandler
     ) async throws {
-        try await withCheckedThrowingContinuation { continuation in
+        try await SMBTaskOperation.run { completion in
             uploadItem(
                 at: url, toPath: toPath, progress: progress,
-                completionHandler: asyncHandler(continuation)
+                completionHandler: completion
             )
         }
     }
@@ -1160,10 +1167,10 @@ public class SMB2FileOperations: NSObject, @unchecked Sendable {
     open func uploadItem(
         at url: URL, toPath: String, overwrite: Bool, progress: WriteProgressHandler
     ) async throws {
-        try await withCheckedThrowingContinuation { continuation in
+        try await SMBTaskOperation.run { completion in
             uploadItem(
                 at: url, toPath: toPath, overwrite: overwrite, progress: progress,
-                completionHandler: asyncHandler(continuation)
+                completionHandler: completion
             )
         }
     }
@@ -1210,10 +1217,10 @@ public class SMB2FileOperations: NSObject, @unchecked Sendable {
     open func downloadItem(
         atPath path: String, to url: URL, progress: ReadProgressHandler
     ) async throws {
-        try await withCheckedThrowingContinuation { continuation in
+        try await SMBTaskOperation.run { completion in
             downloadItem(
                 atPath: path, to: url, progress: progress,
-                completionHandler: asyncHandler(continuation)
+                completionHandler: completion
             )
         }
     }
@@ -1252,8 +1259,8 @@ public class SMB2FileOperations: NSObject, @unchecked Sendable {
     ///   - filter: Change types that will be monitored.
     @discardableResult
     func monitorItem(atPath path: String, for filter: SMB2FileChangeType) async throws -> [SMB2FileChangeInfo] {
-        try await withCheckedThrowingContinuation { continuation in
-            monitorItem(atPath: path, for: filter, completionHandler: asyncHandler(continuation))
+        try await SMBTaskOperation.run { completion in
+            monitorItem(atPath: path, for: filter, completionHandler: completion)
         }
     }
 }

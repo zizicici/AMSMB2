@@ -1607,10 +1607,11 @@ final class SMB2ManagerCodingTests: XCTestCase {
         let oldSecure = try XCTUnwrap(SMB2Manager(coder: unarchiver))
         XCTAssertNil(try fields(oldSecure)["explicitEmptyPassword"])
         let client = try SMB2Client()
-        client.password = ""
-        XCTAssertEqual(client.password, "")
-        client.password = nil
-        XCTAssertNil(client.password)
+        for password in [String?(""), nil] {
+            try client.configure(domain: "", workstation: "", user: "test", password: password, encrypted: false)
+            let native = try client.withThreadSafeContext { $0.pointee.password.map(String.init(cString:)) }
+            XCTAssertEqual(native, password)
+        }
     }
 
     func testInvalidCredentialStringsAreRejected() throws {

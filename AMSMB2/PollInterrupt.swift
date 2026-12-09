@@ -7,7 +7,7 @@ import Glibc
 
 /// Closing the write end wakes the native owner even during a timeout-free handshake.
 final class SMBPollInterrupt: @unchecked Sendable {
-    let readFD: Int32
+    private(set) var readFD: Int32
     private let lock = NSLock()
     private var writeFD: Int32
 
@@ -33,8 +33,16 @@ final class SMBPollInterrupt: @unchecked Sendable {
         }
     }
 
+    // Called on the native owner after poll has returned.
+    func finish() {
+        if readFD >= 0 {
+            _ = close(readFD)
+            readFD = -1
+        }
+    }
+
     deinit {
         signal()
-        _ = close(readFD)
+        finish()
     }
 }

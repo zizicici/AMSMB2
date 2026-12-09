@@ -3,11 +3,10 @@ import Foundation
 /// A connection to one share. Closing a session is terminal. Open another
 /// session to reconnect or work with another share on the same server.
 public final class SMBSession: SMB2FileOperations, @unchecked Sendable {
-    public let share: String
+    public var share: String { lifetime.share }
     private let lifetime: SMBSessionLifetime
 
-    init(share: String, lifetime: SMBSessionLifetime, queue: DispatchQueue) {
-        self.share = share
+    init(lifetime: SMBSessionLifetime, queue: DispatchQueue) {
         self.lifetime = lifetime
         super.init(queue: queue) { lifetime }
     }
@@ -26,6 +25,7 @@ public final class SMBSession: SMB2FileOperations, @unchecked Sendable {
 
 final class SMBSessionLifetime: @unchecked Sendable {
     let client: SMB2Client
+    let share: String
     let encrypted: Bool
     let operations = DispatchGroup()
     private let lock = NSLock()
@@ -35,8 +35,9 @@ final class SMBSessionLifetime: @unchecked Sendable {
     private var phase: Phase = .open
     private var waiters: [(graceful: Bool, finish: @Sendable ((any Error)?) -> Void)] = []
 
-    init(client: SMB2Client, encrypted: Bool) {
+    init(client: SMB2Client, share: String, encrypted: Bool) {
         self.client = client
+        self.share = share
         self.encrypted = encrypted
     }
 
