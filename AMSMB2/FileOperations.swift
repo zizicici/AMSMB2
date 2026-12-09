@@ -247,36 +247,32 @@ public class SMB2FileOperations: NSObject, @unchecked Sendable {
         completionHandler: SimpleCompletionHandler
     ) {
         var times = SMB2FileTimes()
-        var flagUpdates: [(set: SMB2FileHandle.Attributes, clear: SMB2FileHandle.Attributes)] = []
-        func typeError(_ key: URLResourceKey) -> POSIXError {
-            .init(.invalidArgument, description: "Wrong value type for \(key).")
-        }
+        var mentioned = SMB2FileHandle.Attributes()
+        var enabled = SMB2FileHandle.Attributes()
         do {
-            for attribute in attributes {
-                switch attribute.key {
-                case .creationDateKey:
-                    guard let date = attribute.value as? Date else { throw typeError(attribute.key) }
-                    times.creation = try SMB2Timestamp(date).fileTime
-                case .contentAccessDateKey:
-                    guard let date = attribute.value as? Date else { throw typeError(attribute.key) }
-                    times.access = try SMB2Timestamp(date).fileTime
-                case .contentModificationDateKey:
-                    guard let date = attribute.value as? Date else { throw typeError(attribute.key) }
-                    times.write = try SMB2Timestamp(date).fileTime
-                case .attributeModificationDateKey:
-                    guard let date = attribute.value as? Date else { throw typeError(attribute.key) }
-                    times.change = try SMB2Timestamp(date).fileTime
-                case .isUserImmutableKey:
-                    guard let value = attribute.value as? Bool else { throw typeError(attribute.key) }
-                    flagUpdates.append(value ? (.readonly, []) : ([], .readonly))
-                case .isSystemImmutableKey:
-                    guard let value = attribute.value as? Bool else { throw typeError(attribute.key) }
-                    flagUpdates.append(value ? (.system, []) : ([], .system))
-                case .isHiddenKey:
-                    guard let value = attribute.value as? Bool else { throw typeError(attribute.key) }
-                    flagUpdates.append(value ? (.hidden, []) : ([], .hidden))
-                default:
-                    break
+            for (key, value) in attributes {
+                func wrongType() -> POSIXError {
+                    .init(.invalidArgument, description: "Wrong value type for \(key).")
+                }
+                func fileTime() throws -> UInt64 {
+                    guard let date = value as? Date else { throw wrongType() }
+                    return try SMB2Timestamp(date).fileTime
+                }
+                func update(_ flag: SMB2FileHandle.Attributes) throws {
+                    guard let isSet = value as? Bool else { throw wrongType() }
+                    mentioned.insert(flag)
+                    if isSet { enabled.insert(flag) }
+                }
+
+                switch key {
+                case .creationDateKey: times.creation = try fileTime()
+                case .contentAccessDateKey: times.access = try fileTime()
+                case .contentModificationDateKey: times.write = try fileTime()
+                case .attributeModificationDateKey: times.change = try fileTime()
+                case .isUserImmutableKey: try update(.readonly)
+                case .isSystemImmutableKey: try update(.system)
+                case .isHiddenKey: try update(.hidden)
+                default: break
                 }
             }
         } catch {
@@ -285,13 +281,13 @@ public class SMB2FileOperations: NSObject, @unchecked Sendable {
             return
         }
 
-        with(onNativeOwner: true, completionHandler: completionHandler) { [times, flagUpdates] client in
+        with(onNativeOwner: true, completionHandler: completionHandler) { [times, mentioned, enabled] client in
             // Attribute-only access: no data read or write, so servers allow
             // this on files the caller can neither read nor write — which is
             // what makes clearing a readonly/immutable flag possible at all.
             let file = try SMB2FileHandle(
                 path: path,
-                desiredAccess: flagUpdates.isEmpty ? .fileWriteAttributes : [.fileReadAttributes, .fileWriteAttributes],
+                desiredAccess: mentioned.isEmpty ? .fileWriteAttributes : [.fileReadAttributes, .fileWriteAttributes],
                 shareAccess: [.read, .write],
                 createDisposition: .open,
                 on: client
@@ -302,14 +298,9 @@ public class SMB2FileOperations: NSObject, @unchecked Sendable {
                 // merge the caller's flags into the file's current word instead
                 // of clobbering flags the dictionary does not mention.
                 var word = SMB2FileHandle.Attributes()
-                if !flagUpdates.isEmpty {
-                    word = SMB2FileHandle.Attributes(
-                        rawValue: try file.fstat().smb2_attributes
-                    ).subtracting(.normal)
-                    for update in flagUpdates {
-                        word.formUnion(update.set)
-                        word.subtract(update.clear)
-                    }
+                if !mentioned.isEmpty {
+                    let current = SMB2FileHandle.Attributes(rawValue: try file.fstat().smb2_attributes)
+                    word = current.subtracting(mentioned.union(.normal)).union(enabled)
                     if word.isEmpty { word = .normal }
                 }
                 try file.set(times: times, attributes: word)

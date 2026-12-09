@@ -361,6 +361,11 @@ class SMB2ManagerTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(cleared.immutable, false)
         XCTAssertEqual(cleared.hidden, true, "clearing one flag must keep the others")
 
+        try await smb.setAttributes(attributes: [.isHiddenKey: false, .isUserImmutableKey: true], ofItemAtPath: file)
+        let mixed = try await flags()
+        XCTAssertFalse(mixed.hidden)
+        XCTAssertTrue(mixed.immutable)
+
         do {
             try await smb.setAttributes(attributes: [.isHiddenKey: "yes"], ofItemAtPath: file)
             XCTFail("Expected an invalid-argument error for a mistyped value")
