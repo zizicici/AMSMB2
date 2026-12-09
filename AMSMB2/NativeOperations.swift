@@ -13,7 +13,8 @@ extension SMB2Client {
         try server.validateCString()
         try share.validateCString()
         try user?.validateCString()
-        try async_await { context, cbPtr -> Int32 in
+        // Native submission resolves the hostname synchronously before it starts the handshake.
+        try async_await(since: ProcessInfo.processInfo.systemUptime) { context, cbPtr -> Int32 in
             smb2_connect_share_async(
                 context, server, share, user, SMB2Client.generic_handler, cbPtr
             )

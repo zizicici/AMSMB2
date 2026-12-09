@@ -49,6 +49,8 @@ func listFiles(on manager: SMB2Manager, share: String) async throws -> [String] 
 
 A graceful close finishes previously accepted transfers, including their final flush and close. An idle download stream keeps its place until the session closes. A forced close interrupts pending network waits, including waits with a disabled timeout. Cancelling a Swift file operation before its first native submission prevents it from reaching the server. An already submitted request retains its buffers until completion. Cancelling a transfer stops subsequent chunks.
 
+A connection's timeout includes hostname resolution. The system resolver runs synchronously, so cancellation and deadline checks resume after it returns. Local transfers using a named pipe also depend on its peer to unblock file I/O.
+
 Async sequence uploads coalesce small elements into batches of up to one write chunk, capped at 4 MiB of unread ordinary data. A larger element is consumed in slices. The producer can hold one additional element while waiting for space. Downloads using `AsyncThrowingStream` read one chunk per pull.
 
 ## Existing manager clients
