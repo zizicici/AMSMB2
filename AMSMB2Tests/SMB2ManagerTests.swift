@@ -64,6 +64,39 @@ class SMB2ManagerTests: XCTestCase, @unchecked Sendable {
 
     lazy var encrypted: Bool = ProcessInfo.processInfo.environment["SMB_ENCRYPTED"] == "1"
 
+    func testIndependentSessionsReleaseHandlesAndNeverFollowManagerShareSwitches() async throws {
+        let manager = try XCTUnwrap(SMB2Manager(url: server, credential: credential))
+        let writer = try await manager.openSession(name: share, encrypted: encrypted)
+        let observer = try await manager.openSession(name: share, encrypted: encrypted)
+        let path = UUID().uuidString
+        let moved = path + "-moved"
+        addTeardownBlock {
+            try? await observer.removeFile(atPath: path)
+            try? await observer.removeFile(atPath: moved)
+            try? await observer.close()
+        }
+        let data = Data(repeating: 17, count: 256)
+        try await writer.write(data: data, toPath: path, progress: nil)
+        let stream: AsyncThrowingStream<Data, any Error> = writer.contents(atPath: path)
+        var iterator = stream.makeAsyncIterator()
+        let first = try await iterator.next()
+        XCTAssertEqual(first, data)
+
+        try await manager.connectShare(name: ProcessInfo.processInfo.environment["SMB_OTHER_SHARE"] ?? share)
+        try await manager.disconnectShare()
+        try await writer.echo()
+        async let a: Void = writer.close()
+        async let b: Void = writer.close()
+        _ = try await (a, b)
+        do {
+            _ = try await iterator.next()
+            XCTFail("Old stream used a closed session")
+        } catch { XCTAssertEqual((error as? POSIXError)?.code, .ENOTCONN) }
+        try await observer.moveItem(atPath: path, toPath: moved)
+        let observed = try await observer.contents(atPath: moved, progress: nil)
+        XCTAssertEqual(observed, data)
+    }
+
     func testConnectUsingURLCredentials() async throws {
         guard let credential else { throw XCTSkip("Requires a configured server account") }
         var parts = try XCTUnwrap(URLComponents(url: server, resolvingAgainstBaseURL: false))

@@ -58,7 +58,11 @@ final class SMB2Client: CustomReflectable, @unchecked Sendable {
         // nil after retirement. Readers may already be blocked waiting for a producer.
         private var handlers: [ObjectIdentifier: @Sendable () -> Void]? = [:]
 
-        func cancel(on queue: DispatchQueue) {
+        // A forced manager disconnect also owns clients still negotiating or serving IPC$.
+        private let transportsClosed = DispatchGroup()
+
+        @discardableResult
+        func cancel(on queue: DispatchQueue) -> DispatchGroup {
             let pending = lock.withLock {
                 let pending = handlers
                 handlers = nil
@@ -67,6 +71,7 @@ final class SMB2Client: CustomReflectable, @unchecked Sendable {
             if let pending {
                 for stop in pending.values { queue.async(execute: stop) }
             }
+            return transportsClosed
         }
 
         func check() throws {
@@ -77,6 +82,23 @@ final class SMB2Client: CustomReflectable, @unchecked Sendable {
             try lock.withLock {
                 guard handlers != nil else { throw POSIXError(.ECANCELED) }
                 handlers?[id] = onCancel
+            }
+        }
+
+        func registerTransport(_ client: SMB2Client) throws {
+            try lock.withLock {
+                guard handlers != nil else { throw POSIXError(.ECANCELED) }
+                transportsClosed.enter()
+                handlers?[ObjectIdentifier(client)] = { [weak client, transportsClosed] in
+                    client?.destroyContext()
+                    transportsClosed.leave()
+                }
+            }
+        }
+
+        func unregisterTransport(_ client: SMB2Client) {
+            lock.withLock {
+                if handlers?.removeValue(forKey: ObjectIdentifier(client)) != nil { transportsClosed.leave() }
             }
         }
 
@@ -93,23 +115,23 @@ final class SMB2Client: CustomReflectable, @unchecked Sendable {
     }
 
     private let configuredTimeout: Timeout
-    private let cancellation: Cancellation
+    let cancellation: Cancellation
 
     init(timeout: Timeout = Timeout(), cancellation: Cancellation = Cancellation()) throws {
         self.configuredTimeout = timeout
         self.cancellation = cancellation
         interrupt = try SMBPollInterrupt()
         owner.setSpecific(key: ownerKey, value: ())
-        try cancellation.register(ObjectIdentifier(interrupt)) { [interrupt] in interrupt.signal() }
         self.context = try smb2_init_context().unwrap()
+        try cancellation.registerTransport(self)
     }
 
     deinit {
         // No network I/O here: a graceful disconnect can block up to the
         // full timeout on whatever thread drops the last reference. Any
         // open handles are freed by the destroy sweep.
-        cancellation.unregister(ObjectIdentifier(interrupt))
         destroyContext()
+        cancellation.unregisterTransport(self)
     }
 
     func destroyContext() {
