@@ -145,7 +145,8 @@ final class SMB2FileHandle: @unchecked Sendable {
     init(fileDescriptor: smb2_file_id, endOfFile: UInt64? = nil, attributes: Attributes? = nil, on client: SMB2Client) throws {
         self.client = client
         createEndOfFile = endOfFile
-        createAttributes = attributes
+        // Zero provides no type or flag information. Query the open handle when needed.
+        createAttributes = attributes.flatMap { $0.isEmpty ? nil : $0 }
         var fileDescriptor = fileDescriptor
         self.handle = try client.withThreadSafeContext { context in
             if let handle = smb2_fh_from_file_id(context, &fileDescriptor) { return handle }
