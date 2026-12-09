@@ -319,7 +319,8 @@ extension SMB2Manager {
 
      - Parameters:
        - atPath: path of directory to be removed.
-       - recursive: children items will be deleted if `true`.
+       - recursive: When true, removes descendants and treats each symbolic link, including one at
+         the requested path, as a leaf. The target is preserved. When false, the server checks the directory type.
        - completionHandler: closure will be run after operation is completed.
      */
     @available(swift, obsoleted: 1.0)

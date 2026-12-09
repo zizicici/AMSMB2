@@ -55,6 +55,8 @@ Async sequence uploads coalesce small elements into batches of up to one write c
 
 Directory copies read source files as they are reached and create each nonempty destination directory when entering it. A progress stop or error leaves the entries created up to that point.
 
+Recursive removal checks the tree before it starts deleting. It removes symbolic links themselves, including a link at the requested path. On shares that omit file IDs or report creation times only in whole seconds, the check may need to keep one handle open per entry. If the server's open-file limit is reached during this check, the tree remains intact.
+
 ## Existing manager clients
 
 `SMB2Manager.connectShare`, `disconnectShare`, the Objective-C completion handlers and the archive formats remain available. Manager operations capture the selected session at submission. Calling `disconnectShare` retires the manager's selected connections. Sessions returned by `openSession` have their own lifetime and close independently.

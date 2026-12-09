@@ -755,7 +755,7 @@ class SMB2ManagerTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(data, payload)
     }
 
-    func testRecursiveRemovalPreservesDirectoryLinkTargets() async throws {
+    func testRecursiveRemovalPreservesLinkTargets() async throws {
         let smb = SMB2Manager(url: server, credential: credential)!
         let root = folderName(postfix: UUID().uuidString)
         let target = root + "/target"
@@ -767,12 +767,14 @@ class SMB2ManagerTests: XCTestCase, @unchecked Sendable {
 
         try await smb.createDirectory(atPath: target)
         try await smb.write(data: payload, toPath: target + "/keep", progress: nil)
-        for (name, destination) in [("item", "target"), ("directory", "target"), ("parent/child", "../target")] {
+        for (name, destination) in [("item", "target"), ("directory", "target"), ("file", "target/keep"),
+                                    ("parent/child", "../target")] {
             try await smb.createSymbolicLink(atPath: root + "/" + name, withDestinationPath: destination)
         }
 
         try await smb.removeItem(atPath: root + "/item")
         try await smb.removeDirectory(atPath: root + "/directory", recursive: true)
+        try await smb.removeDirectory(atPath: root + "/file", recursive: true)
         try await smb.removeItem(atPath: root + "/parent")
         let contents = try await smb.contents(atPath: target + "/keep")
         XCTAssertEqual(contents, payload)
