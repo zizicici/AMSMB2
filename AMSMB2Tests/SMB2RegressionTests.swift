@@ -347,6 +347,21 @@ final class SMB2RegressionTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: url), original)
     }
 
+    func testPrematureDownloadEOFPreservesUnwrittenLocalBytes() throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let original = Data("existing contents".utf8)
+        for prefix in [Data(), Data("new".utf8)] {
+            try original.write(to: url)
+            var chunk = prefix
+            XCTAssertThrowsError(try SMB2DownloadDestination.file(url).copyContents(length: 8, chunkSize: 4, read: { _ in
+                defer { chunk = Data() }
+                return chunk
+            }, progress: nil)) { XCTAssertEqual(($0 as? POSIXError)?.code, .EIO) }
+            XCTAssertEqual(try Data(contentsOf: url), prefix + original.dropFirst(prefix.count))
+        }
+    }
+
     func testOutputStreamWritesEveryByteAfterShortWrites() throws {
         final class PartialOutput: OutputStream {
             var received = Data()

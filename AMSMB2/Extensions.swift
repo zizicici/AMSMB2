@@ -276,7 +276,11 @@ enum SMB2DownloadDestination {
     func copyContents(length: Int64, chunkSize: Int, read: (Int) throws -> Data,
                       progress: SMB2Manager.ReadProgressHandler) throws {
         func readChunk(remaining: Int64) throws -> Data {
-            try read(Int(min(remaining, Int64(chunkSize))))
+            let data = try read(Int(min(remaining, Int64(chunkSize))))
+            if case .file = self, data.isEmpty {
+                throw POSIXError(.ioError, description: "The remote file ended before its reported size.")
+            }
+            return data
         }
 
         // A source read can still fail after the remote file was opened and sized.
