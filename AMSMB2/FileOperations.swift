@@ -905,8 +905,11 @@ public class SMB2FileOperations: NSObject, @unchecked Sendable {
                 let length = SMBFileTransfer.uploadChunkSize(chunkSize, client: client)
                 input.open(batchSize: length)
                 defer { input.close() }
-                try SMBFileTransfer.write(client: client, toPath: path, progress: progress) { _ in
-                    try input.next(upTo: length)
+                var first = try input.next(upTo: length)
+                try SMBFileTransfer.withUploadFile(SMB2FileHandle(forCreatingIfNotExistsAtPath: path, on: client)) { file in
+                    _ = try SMBFileTransfer.writeChunks(to: file, chunk: &first, progress: progress()) { _ in
+                        try input.next(upTo: length)
+                    }
                 }
             }
         }
@@ -1103,7 +1106,7 @@ public class SMB2FileOperations: NSObject, @unchecked Sendable {
                 }
                 let initialSize = try regularFileSize()
                 var buffer = Data(count: SMBFileTransfer.uploadChunkSize(client: client))
-                try SMBFileTransfer.write(client: client, toPath: toPath, overwrite: overwrite, progress: progress, next: { offset in
+                func read(at offset: UInt64) throws -> Data {
                     let count = try buffer.withUnsafeMutableBytes { try source.read(into: $0) }
                     // Some virtual files report a nominal size. Confirm a real shrink on the same descriptor.
                     if count == 0, let initialSize, offset < initialSize,
@@ -1111,10 +1114,24 @@ public class SMB2FileOperations: NSObject, @unchecked Sendable {
                         throw POSIXError(.ioError, description: "The local upload source was truncated during the transfer.")
                     }
                     return buffer.prefix(count)
-                }, atEnd: { written in
-                    guard let initialSize, written > 0, written >= initialSize else { return false }
-                    return (try? regularFileSize()) == written
-                })
+                }
+
+                // Read before opening the destination so a source failure leaves it untouched.
+                var first = try read(at: 0)
+                let file = try overwrite
+                    ? SMB2FileHandle(forWritingOrCreatingAtPath: toPath, on: client)
+                    : SMB2FileHandle(forCreatingIfNotExistsAtPath: toPath, on: client)
+                try SMBFileTransfer.withUploadFile(file) { file in
+                    let result = try SMBFileTransfer.writeChunks(to: file, chunk: &first, progress: progress(), next: read)
+                    guard overwrite else { return }
+                    // After a progress stop, only truncate if the same descriptor confirms EOF.
+                    // Reading ahead here could block on a pipe.
+                    if !result.reachedEOF {
+                        guard let initialSize, result.bytes >= initialSize,
+                              (try? regularFileSize()) == result.bytes else { return }
+                    }
+                    try file.resize(to: result.bytes)
+                }
             }
         }
     }

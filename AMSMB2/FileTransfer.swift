@@ -27,70 +27,41 @@ enum SMBFileTransfer {
     }
 
     static func write(client: SMB2Client, input: () throws -> DataInput, toPath: String, offset: Int64? = nil) throws {
-        try withUploadFile(toPath, offset: offset, overwrite: false, on: client) { file in
-            // The bytes and any captures of the progress handler stay cancellable until OPEN.
+        let file = try offset == nil
+            ? SMB2FileHandle(forCreatingIfNotExistsAtPath: toPath, on: client)
+            : SMB2FileHandle(forWritingAtPath: toPath, on: client)
+        try withUploadFile(file) { file in
+            // Keep the queued input cancellable until the remote OPEN has completed.
             let (data, progress) = try input()
             let length = uploadChunkSize(client: client)
-            var first = data.prefix(length)
-            try write(to: file, offset: offset, overwrite: false, chunk: &first, progress: progress) { position in
-                data.dropFirst(Int(position)).prefix(length)
+            var chunk = data.prefix(length)
+            if let offset { try file.resize(to: UInt64(offset)) }
+            _ = try writeChunks(to: file, from: UInt64(offset ?? 0), chunk: &chunk, progress: progress) { written in
+                data.dropFirst(Int(written)).prefix(length)
             }
         }
     }
 
-    static func write(
-        client: SMB2Client, toPath: String, offset: Int64? = nil, overwrite: Bool = false,
-        progress: () throws -> WriteProgressHandler, next: (UInt64) throws -> Data,
-        atEnd: (UInt64) -> Bool = { _ in false }
-    ) throws {
-        // A first source error must leave an existing destination untouched.
-        var first = try next(0)
-        try withUploadFile(toPath, offset: offset, overwrite: overwrite, on: client) { file in
-            try write(to: file, offset: offset, overwrite: overwrite, chunk: &first,
-                      progress: progress(), next: next, atEnd: atEnd)
-        }
-    }
-
-    private static func withUploadFile(
-        _ path: String, offset: Int64?, overwrite: Bool, on client: SMB2Client,
-        write: (SMB2FileHandle) throws -> Void
-    ) throws {
-        let file: SMB2FileHandle
-        if offset != nil {
-            file = try SMB2FileHandle(forWritingAtPath: path, on: client)
-        } else if overwrite {
-            file = try SMB2FileHandle(forWritingOrCreatingAtPath: path, on: client)
-        } else {
-            file = try SMB2FileHandle(forCreatingIfNotExistsAtPath: path, on: client)
-        }
+    static func withUploadFile(_ file: SMB2FileHandle, write: (SMB2FileHandle) throws -> Void) throws {
         defer { try? file.close() }
         try write(file)
         try file.fsync()
         try file.close(requireAcknowledgement: true)
     }
 
-    private static func write(
-        to file: SMB2FileHandle, offset: Int64?, overwrite: Bool, chunk: inout Data,
-        progress: WriteProgressHandler, next: (UInt64) throws -> Data, atEnd: (UInt64) -> Bool = { _ in false }
-    ) throws {
-        if let offset { try file.resize(to: UInt64(offset)) }
-
-        var totalWritten: UInt64 = 0
-        var complete = true
+    static func writeChunks(
+        to file: SMB2FileHandle, from offset: UInt64 = 0, chunk: inout Data,
+        progress: WriteProgressHandler, next: (UInt64) throws -> Data
+    ) throws -> (bytes: UInt64, reachedEOF: Bool) {
+        var written: UInt64 = 0
         while !chunk.isEmpty {
-            let written = try file.write(toAbsoluteOffset: UInt64(offset ?? 0) + totalWritten, data: chunk)
-            totalWritten += UInt64(written)
-            if progress?(Int64(totalWritten)) == false {
-                complete = atEnd(totalWritten)
-                break
-            }
+            written += UInt64(try file.write(toAbsoluteOffset: offset + written, data: chunk))
+            if progress?(Int64(written)) == false { return (written, false) }
+            // Drop the current slice before the source refills its buffer.
             chunk = Data()
-            chunk = try next(totalWritten)
+            chunk = try next(written)
         }
-        // An unwritten tail can also belong to the source through another name.
-        if overwrite, complete {
-            try file.resize(to: totalWritten)
-        }
+        return (written, true)
     }
 }
 
