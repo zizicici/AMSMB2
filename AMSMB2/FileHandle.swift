@@ -78,6 +78,7 @@ final class SMB2FileHandle: @unchecked Sendable {
     private let client: SMB2Client
     private var handle: smb2fh?
     private let createEndOfFile: UInt64?
+    let createAttributes: Attributes?
 
     convenience init(forReadingAtPath path: String, on client: SMB2Client) throws {
         do {
@@ -124,7 +125,7 @@ final class SMB2FileHandle: @unchecked Sendable {
         let opened = try path.trimmedPath.withCString { path in
             try client.async_await_pdu(since: start, dataHandler: { _, reply in
                 let reply = try reply.unwrap().assumingMemoryBound(to: smb2_create_reply.self).pointee
-                return (id: reply.file_id, endOfFile: reply.end_of_file)
+                return (id: reply.file_id, endOfFile: reply.end_of_file, attributes: Attributes(rawValue: reply.file_attributes))
             }) {
                 context, cbPtr -> UnsafeMutablePointer<smb2_pdu>? in
                 var req = smb2_create_request()
@@ -138,12 +139,13 @@ final class SMB2FileHandle: @unchecked Sendable {
                 return smb2_cmd_create_async(context, &req, SMB2Client.generic_handler, cbPtr)
             }
         }.data
-        try self.init(fileDescriptor: opened.id, endOfFile: opened.endOfFile, on: client)
+        try self.init(fileDescriptor: opened.id, endOfFile: opened.endOfFile, attributes: opened.attributes, on: client)
     }
     
-    init(fileDescriptor: smb2_file_id, endOfFile: UInt64? = nil, on client: SMB2Client) throws {
+    init(fileDescriptor: smb2_file_id, endOfFile: UInt64? = nil, attributes: Attributes? = nil, on client: SMB2Client) throws {
         self.client = client
         createEndOfFile = endOfFile
+        createAttributes = attributes
         var fileDescriptor = fileDescriptor
         self.handle = try client.withThreadSafeContext { context in
             if let handle = smb2_fh_from_file_id(context, &fileDescriptor) { return handle }
@@ -177,6 +179,7 @@ final class SMB2FileHandle: @unchecked Sendable {
         self.client = client
         self.handle = handle
         createEndOfFile = nil
+        createAttributes = nil
     }
 
     /// The CREATE reply supplies a size even on a data-only handle. For a link followed

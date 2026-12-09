@@ -81,13 +81,19 @@ final class SMB2RemovalPlan {
                 )
             }
             let owner = Pin(file)
-            let stat = try file.fstat()
-            if stat.resourceType == .directory, let directoryError { throw directoryError }
-            guard [.directory, .file, .link].contains(stat.resourceType) else {
+            let type: smb2_stat_64.ResourceType
+            if let attributes = file.createAttributes, !attributes.contains(.reparsePoint) {
+                type = attributes.contains(.directory) ? .directory : .file
+            } else {
+                // CREATE does not include the reparse tag needed to classify this item.
+                type = try file.fstat().resourceType
+            }
+            if type == .directory, let directoryError { throw directoryError }
+            guard [.directory, .file, .link].contains(type) else {
                 throw POSIXError(.notSupported, description: nil)
             }
             name = path
-            target = .original(owner, type: stat.resourceType)
+            target = .original(owner, type: type)
         }
 
         init(_ name: String, parent: String, stat: smb2_stat_64, on client: SMB2Client) throws {
