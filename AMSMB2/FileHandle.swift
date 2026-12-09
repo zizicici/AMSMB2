@@ -89,10 +89,6 @@ final class SMB2FileHandle: @unchecked Sendable {
         }
     }
 
-    convenience init(forUpdatingAtPath path: String, on client: SMB2Client) throws {
-        try self.init(path, .readWrite, options: [.append] , on: client)
-    }
-
     convenience init(forWritingOrCreatingAtPath path: String, on client: SMB2Client) throws {
         try self.init(writing: path, options: .create, on: client)
     }
@@ -220,7 +216,17 @@ final class SMB2FileHandle: @unchecked Sendable {
     }
 
     func deleteAndClose() throws {
-        try setInfo(smb2_file_disposition_info(delete_pending: 1), infoClass: .disposition)
+        try client.async_await_pdu { context, callback in
+            var request = smb2_set_info_request()
+            request.file_id = smb2_get_file_id(try self.handle.unwrap()).pointee
+            request.info_type = UInt8(SMB2_0_INFO_FILE)
+            request.file_info_class = UInt8(SMB2_FILE_DISPOSITION_INFORMATION)
+            var disposition = smb2_file_disposition_info(delete_pending: 1)
+            return withUnsafeMutablePointer(to: &disposition) { pointer in
+                request.input_data = UnsafeMutableRawPointer(pointer)
+                return smb2_cmd_set_info_async(context, &request, SMB2Client.generic_handler, callback)
+            }
+        }
         try close(requireAcknowledgement: true)
     }
 
@@ -275,25 +281,6 @@ final class SMB2FileHandle: @unchecked Sendable {
         return name.smbPathComponents
     }
     
-    func setInfo<T>(_ value: T, type: InfoType = .file, infoClass: InfoClass) throws {
-        try client.async_await_pdu {
-            context, cbPtr -> UnsafeMutablePointer<smb2_pdu>? in
-            var value = value
-            // file_id is resolved here, under the context lock (the ioctl
-            // pattern): the teardown sweep and a concurrent close free file
-            // handles there, so touching `handle` outside the lock races them.
-            let fileHandle = try self.handle.unwrap()
-            return withUnsafeMutablePointer(to: &value) { buf in
-                var req = smb2_set_info_request()
-                req.file_id = smb2_get_file_id(fileHandle).pointee
-                req.info_type = type.rawValue
-                req.file_info_class = infoClass.rawValue
-                req.input_data = .init(buf)
-                return smb2_cmd_set_info_async(context, &req, SMB2Client.generic_handler, cbPtr)
-            }
-        }
-    }
-    
     func set(times: SMB2FileTimes, attributes: Attributes) throws {
         var data = Data()
         data.append(value: times.creation)
@@ -305,8 +292,8 @@ final class SMB2FileHandle: @unchecked Sendable {
         try client.async_await_pdu { context, callback in
             var request = smb2_set_info_request()
             request.file_id = smb2_get_file_id(try self.handle.unwrap()).pointee
-            request.info_type = InfoType.file.rawValue
-            request.file_info_class = InfoClass.basic.rawValue
+            request.info_type = UInt8(SMB2_0_INFO_FILE)
+            request.file_info_class = UInt8(SMB2_FILE_BASIC_INFORMATION)
             request.buffer_length = UInt32(data.count)
             // Pass the exact 64-bit wire values. libsmb2's typed encoder uses
             // time_t and treats a Unix zero timeval as an omitted field.
@@ -760,52 +747,6 @@ extension SMB2FileHandle {
         static let openReparsePoint = Self(rawValue: SMB2_FILE_OPEN_REPARSE_POINT)
         static let openNoRecall = Self(rawValue: SMB2_FILE_OPEN_NO_RECALL)
         static let openForFreeSpaceQuery = Self(rawValue: SMB2_FILE_OPEN_FOR_FREE_SPACE_QUERY)
-    }
-    
-    struct InfoType: RawRepresentable, Sendable {
-        var rawValue: UInt8
-        
-        init(rawValue: UInt8) {
-            self.rawValue = rawValue
-        }
-
-        static let file = Self(rawValue: SMB2_0_INFO_FILE)
-        static let fileSystem = Self(rawValue: SMB2_0_INFO_FILESYSTEM)
-        static let security = Self(rawValue: SMB2_0_INFO_SECURITY)
-        static let quota = Self(rawValue: SMB2_0_INFO_QUOTA)
-    }
-    
-    struct InfoClass: RawRepresentable, Sendable {
-        var rawValue: UInt8
-        
-        init(rawValue: UInt8) {
-            self.rawValue = rawValue
-        }
-
-        static let directory = Self(rawValue: SMB2_FILE_DIRECTORY_INFORMATION)
-        static let fullDirectory = Self(rawValue: SMB2_FILE_FULL_DIRECTORY_INFORMATION)
-        static let bothDirectory = Self(rawValue: SMB2_FILE_BOTH_DIRECTORY_INFORMATION)
-        static let basic = Self(rawValue: SMB2_FILE_BASIC_INFORMATION)
-        static let standard = Self(rawValue: SMB2_FILE_STANDARD_INFORMATION)
-        static let `internal` = Self(rawValue: SMB2_FILE_INTERNAL_INFORMATION)
-        static let extendedAttribute = Self(rawValue: SMB2_FILE_EA_INFORMATION)
-        static let access = Self(rawValue: SMB2_FILE_ACCESS_INFORMATION)
-        static let name = Self(rawValue: SMB2_FILE_NAME_INFORMATION)
-        static let rename = Self(rawValue: SMB2_FILE_RENAME_INFORMATION)
-        static let link = Self(rawValue: SMB2_FILE_LINK_INFORMATION)
-        static let named = Self(rawValue: SMB2_FILE_NAMES_INFORMATION)
-        static let disposition = Self(rawValue: SMB2_FILE_DISPOSITION_INFORMATION)
-        static let position = Self(rawValue: SMB2_FILE_POSITION_INFORMATION)
-        static let fullExtendedAttribute = Self(rawValue: SMB2_FILE_FULL_EA_INFORMATION)
-        static let mode = Self(rawValue: SMB2_FILE_MODE_INFORMATION)
-        static let alignment = Self(rawValue: SMB2_FILE_ALIGNMENT_INFORMATION)
-        static let all = Self(rawValue: SMB2_FILE_ALL_INFORMATION)
-        static let endOfFile = Self(rawValue: SMB2_FILE_END_OF_FILE_INFORMATION)
-        static let alternativeName = Self(rawValue: SMB2_FILE_ALTERNATE_NAME_INFORMATION)
-        static let objectID = Self(rawValue: SMB2_FILE_OBJECT_ID_INFORMATION)
-        static let attributeTag = Self(rawValue: SMB2_FILE_ATTRIBUTE_TAG_INFORMATION)
-        static let normalizedName = Self(rawValue: SMB2_FILE_NORMALIZED_NAME_INFORMATION)
-        static let id = Self(rawValue: SMB2_FILE_ID_INFORMATION)
     }
 }
 
