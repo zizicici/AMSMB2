@@ -2,14 +2,9 @@ import Foundation
 import SMB2
 
 struct SMB2CopyDirectory {
-    struct Entry {
-        enum Kind: Equatable {
-            case directory(id: UInt64)
-            case file(size: Int64)
-        }
-
+    private struct Entry {
         let path: String
-        let kind: Kind
+        let isDirectory: Bool
     }
 
     static func addBytes(_ first: Int64, _ second: Int64) -> Int64 {
@@ -17,8 +12,8 @@ struct SMB2CopyDirectory {
         return overflow ? .max : sum
     }
 
-    static func prepare(from path: String, to destination: String, on client: SMB2Client,
-                        list: () throws -> [Entry]) throws -> [Entry] {
+    private static func prepare(from path: String, to destination: String, on client: SMB2Client,
+                                recursive: Bool, countBytes: Bool) throws -> (entries: [Entry], total: Int64) {
         let sourceParts = path.smbPathComponents
         let destinationParts = destination.smbPathComponents
         if contains(sourceParts, destinationParts), !destinationParts.dropFirst(sourceParts.count).contains("..") {
@@ -41,11 +36,25 @@ struct SMB2CopyDirectory {
         }
         defer { try? parent.close() }
         let parentID = try metadata { try parent.fstat().smb2_ino } ?? 0
-        let contents = try list()
-        if isListed(parentID, sourceID: sourceID, contents: contents) { throw POSIXError(.EINVAL) }
+        var parentInSource = parentID != 0 && parentID == sourceID
+        var total: Int64 = 0
+        let entries = try SMB2Directory.map(client: client, path: path, recursive: recursive) { relativePath, entry in
+            if matchesParent(entry.st, id: parentID) { parentInSource = true }
+            if countBytes, !entry.st.isDirectory {
+                var size = entry.st.smb2_size
+                if entry.st.resourceType == .link {
+                    let target = try SMB2FileHandle(forReadingAtPath: path.appendingPath(relativePath), on: client)
+                    defer { try? target.close() }
+                    size = try target.fstat().smb2_size
+                }
+                total = addBytes(total, Int64(clamping: size))
+            }
+            return Entry(path: relativePath, isDirectory: entry.st.isDirectory)
+        }
+        if parentInSource { throw POSIXError(.EINVAL) }
         if parentPath.isEmpty, parentID != 0, sourceID != 0 {
             try client.mkdir(destination)
-            return contents
+            return (entries, total)
         }
         if let sourceName = try metadata({ try source.normalizedDirectoryPath() }),
            let parentName = try metadata({ try parent.normalizedDirectoryPath() }) {
@@ -55,15 +64,15 @@ struct SMB2CopyDirectory {
             try createWithVerifiedAncestors(destination, parentPath: parentPath, parentID: parentID,
                                             sourceID: sourceID, on: client)
         }
-        return contents
+        return (entries, total)
     }
 
     static func contains(_ source: [String], _ candidate: [String]) -> Bool {
         candidate.starts(with: source, by: { $0.utf16.elementsEqual($1.utf16) })
     }
 
-    static func isListed(_ id: UInt64, sourceID: UInt64, contents: [Entry]) -> Bool {
-        id != 0 && (id == sourceID || contents.contains { $0.kind == .directory(id: id) })
+    static func matchesParent(_ entry: smb2_stat_64, id: UInt64) -> Bool {
+        id != 0 && entry.isDirectory && entry.smb2_ino == id
     }
 
     private static func metadata<T>(_ lookup: () throws -> T?) throws -> T? {
@@ -128,32 +137,14 @@ extension SMB2CopyDirectory {
             return
         }
 
-        let entries = try SMB2CopyDirectory.prepare(from: path, to: toPath, on: client) {
-            try SMB2Directory.map(client: client, path: path, recursive: recursive) { relativePath, entry in
-                if entry.st.isDirectory {
-                    return .init(path: relativePath, kind: .directory(id: entry.st.smb2_ino))
-                }
-                var size = entry.st.smb2_size
-                if entry.st.resourceType == .link, progress != nil {
-                    let target = try SMB2FileHandle(forReadingAtPath: path.appendingPath(relativePath), on: client)
-                    defer { try? target.close() }
-                    size = try target.fstat().smb2_size
-                }
-                return .init(path: relativePath, kind: .file(size: Int64(clamping: size)))
-            }
-        }
-
-        let total = entries.reduce(Int64(0)) { sum, entry in
-            guard case let .file(size) = entry.kind else { return sum }
-            return SMB2CopyDirectory.addBytes(sum, size)
-        }
+        let (entries, total) = try prepare(from: path, to: toPath, on: client,
+                                           recursive: recursive, countBytes: progress != nil)
         var copied: Int64 = 0
         for entry in entries {
             let destination = toPath.appendingPath(entry.path)
-            switch entry.kind {
-            case .directory:
+            if entry.isDirectory {
                 try client.mkdir(destination)
-            case .file:
+            } else {
                 let fileProgress: SMB2FileOperations.ReadProgressHandler = progress.map { report in
                     { @Sendable [copied] bytes, _ in report(SMB2CopyDirectory.addBytes(copied, bytes), total) }
                 }

@@ -71,14 +71,14 @@ final class SMB2RegressionTests: XCTestCase {
     }
 
     func testCopyParentIdentifiesOnlyKnownDirectories() {
-        let contents = [
-            SMB2CopyDirectory.Entry(path: "dir", kind: .directory(id: 27)),
-            SMB2CopyDirectory.Entry(path: "file", kind: .file(size: 33)),
-        ]
-        XCTAssertTrue(SMB2CopyDirectory.isListed(11, sourceID: 11, contents: contents))
-        XCTAssertTrue(SMB2CopyDirectory.isListed(27, sourceID: 11, contents: contents))
-        XCTAssertFalse(SMB2CopyDirectory.isListed(33, sourceID: 11, contents: contents))
-        XCTAssertFalse(SMB2CopyDirectory.isListed(0, sourceID: 0, contents: contents))
+        var entry = smb2_stat_64()
+        entry.smb2_type = UInt32(SMB2_TYPE_DIRECTORY)
+        XCTAssertFalse(SMB2CopyDirectory.matchesParent(entry, id: 0))
+        entry.smb2_ino = 27
+        XCTAssertTrue(SMB2CopyDirectory.matchesParent(entry, id: 27))
+        XCTAssertFalse(SMB2CopyDirectory.matchesParent(entry, id: 11))
+        entry.smb2_type = UInt32(SMB2_TYPE_FILE)
+        XCTAssertFalse(SMB2CopyDirectory.matchesParent(entry, id: 27))
     }
 
     func testCopyParentComparesServerNamesAsUTF16Components() {
