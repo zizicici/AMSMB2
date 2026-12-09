@@ -60,6 +60,7 @@ final class SMB2Client: @unchecked Sendable {
 
         // A forced manager disconnect also owns clients still negotiating or serving IPC$.
         private let transportsClosed = DispatchGroup()
+        private var openTransports: Set<ObjectIdentifier> = []
 
         @discardableResult
         func cancel(on queue: DispatchQueue) -> DispatchGroup {
@@ -88,17 +89,20 @@ final class SMB2Client: @unchecked Sendable {
         func registerTransport(_ client: SMB2Client) throws {
             try lock.withLock {
                 guard handlers != nil else { throw POSIXError(.ECANCELED) }
+                let id = ObjectIdentifier(client)
+                openTransports.insert(id)
                 transportsClosed.enter()
-                handlers?[ObjectIdentifier(client)] = { [weak client, transportsClosed] in
-                    client?.destroyContext()
-                    transportsClosed.leave()
-                }
+                handlers?[id] = { [weak client] in client?.destroyContext() }
             }
         }
 
         func unregisterTransport(_ client: SMB2Client) {
             lock.withLock {
-                if handlers?.removeValue(forKey: ObjectIdentifier(client)) != nil { transportsClosed.leave() }
+                let id = ObjectIdentifier(client)
+                handlers?.removeValue(forKey: id)
+                // A weak cancellation handler can run after deinit starts, while
+                // teardown is still queued. Only the native owner confirms closure.
+                if openTransports.remove(id) != nil { transportsClosed.leave() }
             }
         }
 

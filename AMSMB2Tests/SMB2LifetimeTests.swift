@@ -90,6 +90,36 @@ final class SMB2LifetimeTests: XCTestCase {
         wait(for: [closed, finished], timeout: 2)
     }
 
+    func testRetiredTransportWaitsForNativeDestructionAfterItsLastReferenceIsReleased() throws {
+        let cancellation = SMB2Client.Cancellation()
+        let resumeOwner = DispatchSemaphore(value: 0)
+        let releaseClient = DispatchSemaphore(value: 0)
+        var client: SMB2Client? = try SMB2Client(cancellation: cancellation)
+        let isDeinitializing = { [weak client] in client == nil }
+        client?.enqueueNative { resumeOwner.wait() }
+        DispatchQueue.global().async { [client] in
+            releaseClient.wait()
+            withExtendedLifetime(client) {}
+        }
+        client = nil
+        releaseClient.signal()
+
+        // The weak reference clears at the start of deinit. Its native destruction
+        // is still queued behind resumeOwner, even after all cancellation handlers run.
+        let deadline = DispatchTime.now() + 2
+        while !isDeinitializing(), DispatchTime.now() < deadline { Thread.sleep(forTimeInterval: 0.001) }
+        guard isDeinitializing() else {
+            resumeOwner.signal()
+            return XCTFail("The client's last reference was not released")
+        }
+        let queue = DispatchQueue(label: "test.retiredTransport")
+        let closed = cancellation.cancel(on: queue)
+        queue.sync {}
+        XCTAssertEqual(closed.wait(timeout: .now()), .timedOut)
+        resumeOwner.signal()
+        XCTAssertEqual(closed.wait(timeout: .now() + 2), .success)
+    }
+
     func testCancellingAQueuedMutationPreservesTheSubmittedRequest() async throws {
         let (client, peer) = try makeClient()
         defer { client.destroyContext(); _ = close(peer) }
