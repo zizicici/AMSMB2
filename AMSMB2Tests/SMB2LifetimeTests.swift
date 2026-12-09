@@ -19,7 +19,7 @@ final class SMB2LifetimeTests: XCTestCase {
     func testCancelledSymlinkDeletesTheFileCreatedForItsReparsePoint() async throws {
         let (client, peer) = try makeClient()
         defer { client.destroyContext(); _ = close(peer) }
-        let session = SMBSession(lifetime: .init(client: client, share: "test", encrypted: false), queue: .global())
+        let session = SMBSession(client: client, share: "test", encrypted: false, queue: .global())
         func reply(to request: Data, body: Data) throws {
             let packet = response(for: request) + body
             var length = UInt32(packet.count).bigEndian
@@ -123,7 +123,7 @@ final class SMB2LifetimeTests: XCTestCase {
     func testCancellingAQueuedMutationPreservesTheSubmittedRequest() async throws {
         let (client, peer) = try makeClient()
         defer { client.destroyContext(); _ = close(peer) }
-        let session = SMBSession(lifetime: .init(client: client, share: "test", encrypted: false),
+        let session = SMBSession(client: client, share: "test", encrypted: false,
                                  queue: DispatchQueue(label: "test.requests", attributes: .concurrent))
         let first = Task { try await session.echo() }
         let echo = try receivePacket(peer)
@@ -163,14 +163,11 @@ final class SMB2LifetimeTests: XCTestCase {
             transfers.resume()
             resumeOwner.signal()
         }
-        let lifetime = SMBSessionLifetime(client: client, share: "test", encrypted: false)
+        let selected = SMBSession(client: client, share: "test", encrypted: false, queue: transfers)
         for streamed in [false, true] {
             let queued = expectation(description: "write reached session admission")
             let released = expectation(description: "cancelled write released its input")
-            let session = SMB2FileOperations(queue: transfers) {
-                queued.fulfill()
-                return lifetime
-            }
+            let session = AdmissionObserver(session: selected, admitted: queued)
             let upload = Task {
                 let size = 64 * 1024
                 let bytes = UnsafeMutableRawPointer.allocate(byteCount: size, alignment: 16)
@@ -201,7 +198,7 @@ final class SMB2LifetimeTests: XCTestCase {
     func testGracefulCloseAfterForcedCloseCannotConfirmLogoff() async throws {
         let (client, peer) = try makeClient()
         defer { _ = close(peer) }
-        let session = SMBSession(lifetime: .init(client: client, share: "test", encrypted: false), queue: .global())
+        let session = SMBSession(client: client, share: "test", encrypted: false, queue: .global())
         try await session.close(gracefully: false)
         try await session.close(gracefully: false)
         do {
@@ -637,6 +634,22 @@ final class SMB2LifetimeTests: XCTestCase {
         XCTAssertEqual(done.wait(timeout: .now() + 30), .success)
         stopPeer.signal()
         wait(for: [peerFinished], timeout: 15)
+    }
+}
+
+private final class AdmissionObserver: SMB2FileOperations, @unchecked Sendable {
+    private let session: SMBSession
+    private let admitted: XCTestExpectation
+
+    init(session: SMBSession, admitted: XCTestExpectation) {
+        self.session = session
+        self.admitted = admitted
+        super.init(queue: session.q)
+    }
+
+    override func selectedSession() -> SMBSession? {
+        admitted.fulfill()
+        return session
     }
 }
 

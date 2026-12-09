@@ -3,29 +3,21 @@ import Foundation
 /// A connection to one share. Closing a session is terminal. Open another
 /// session to reconnect or work with another share on the same server.
 public final class SMBSession: SMB2FileOperations, @unchecked Sendable {
-    public var share: String { lifetime.share }
-    private let lifetime: SMBSessionLifetime
-
-    init(lifetime: SMBSessionLifetime, queue: DispatchQueue) {
-        self.lifetime = lifetime
-        super.init(queue: queue) { lifetime }
-    }
+    override func selectedSession() -> SMBSession? { self }
 
     public var timeout: TimeInterval {
-        get { lifetime.client.timeout }
-        set { lifetime.client.timeout = newValue }
+        get { client.timeout }
+        set { client.timeout = newValue }
     }
 
     /// Graceful close drains admitted transfers including their final FLUSH and CLOSE.
     /// A forced close interrupts pending network waits and supersedes a graceful close.
     public func close(gracefully: Bool = true) async throws {
-        try await lifetime.close(gracefully: gracefully)
+        try await close(gracefully: gracefully, allowAlreadyClosed: false)
     }
-}
 
-final class SMBSessionLifetime: @unchecked Sendable {
     let client: SMB2Client
-    let share: String
+    public let share: String
     let encrypted: Bool
     let operations = DispatchGroup()
     private let lock = NSLock()
@@ -35,10 +27,11 @@ final class SMBSessionLifetime: @unchecked Sendable {
     private var phase: Phase = .open
     private var waiters: [(graceful: Bool, finish: @Sendable ((any Error)?) -> Void)] = []
 
-    init(client: SMB2Client, share: String, encrypted: Bool) {
+    init(client: SMB2Client, share: String, encrypted: Bool, queue: DispatchQueue) {
         self.client = client
         self.share = share
         self.encrypted = encrypted
+        super.init(queue: queue)
     }
 
     func begin() throws {
@@ -48,7 +41,7 @@ final class SMBSessionLifetime: @unchecked Sendable {
         }
     }
 
-    func close(gracefully: Bool, allowAlreadyClosed: Bool = false) async throws {
+    func close(gracefully: Bool, allowAlreadyClosed: Bool) async throws {
         try await withCheckedThrowingContinuation { continuation in
             close(gracefully: gracefully, allowAlreadyClosed: allowAlreadyClosed, finish: asyncHandler(continuation))
         }

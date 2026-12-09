@@ -37,11 +37,6 @@ import SystemPackage
 @objc(AMSMB2Manager)
 #endif
 public class SMB2Manager: SMB2FileOperations, NSSecureCoding, Codable, NSCopying, CustomReflectable, @unchecked Sendable {
-    private final class Selection: @unchecked Sendable {
-        let lock = NSLock()
-        var session: SMBSessionLifetime?
-    }
-
     /// A disconnect retires these requests. Later operations have a separate group and connect lock.
     private final class Requests: Sendable {
         let operations = DispatchGroup()
@@ -51,30 +46,28 @@ public class SMB2Manager: SMB2FileOperations, NSSecureCoding, Codable, NSCopying
     }
 
     private struct GracefulDisconnect: Sendable {
-        let sessions: [SMBSessionLifetime]
+        let sessions: [SMBSession]
         let cancellation: SMB2Client.Cancellation
         let finish: @Sendable ((any Error)?) -> Void
     }
 
     private struct WeakSession {
-        weak var session: SMBSessionLifetime?
+        weak var session: SMBSession?
     }
 
-    private let selection: Selection
-    private var clientLock: NSLock { selection.lock }
-    private var session: SMBSessionLifetime? {
-        get { selection.session }
-        set { selection.session = newValue }
-    }
+    private let clientLock = NSLock()
+    private var session: SMBSession?
     private var replacedSessions: [WeakSession] = []
     private var requests = Requests()
     private var draining: [ObjectIdentifier: GracefulDisconnect] = [:]
+
+    override func selectedSession() -> SMBSession? { clientLock.withLock { session } }
 
     var client: SMB2Client? {
         selectedSession()?.client
     }
 
-    private func currentSession(for submitted: Requests) throws -> SMBSessionLifetime? {
+    private func currentSession(for submitted: Requests) throws -> SMBSession? {
         clientLock.lock()
         defer { clientLock.unlock() }
         guard requests === submitted else { throw POSIXError(.ECANCELED) }
@@ -100,7 +93,7 @@ public class SMB2Manager: SMB2FileOperations, NSSecureCoding, Codable, NSCopying
             replacedSessions.removeAll { $0.session == nil }
             replacedSessions.append(WeakSession(session: previous))
         }
-        session = SMBSessionLifetime(client: client, share: share, encrypted: encrypted)
+        session = SMBSession(client: client, share: share, encrypted: encrypted, queue: q)
         clientLock.unlock()
         // Client destruction may acquire the context lock and perform I/O.
         withExtendedLifetime(previous) {}
@@ -219,10 +212,8 @@ public class SMB2Manager: SMB2FileOperations, NSSecureCoding, Codable, NSCopying
         self.url = url
         self.credentials = credentials
         configuredTimeout = .init(timeout)
-        let selection = Selection()
-        self.selection = selection
         let q = DispatchQueue(label: "smb2_queue_" + (url.host ?? ""), qos: .default, attributes: .concurrent)
-        super.init(queue: q) { selection.lock.withLock { selection.session } }
+        super.init(queue: q)
     }
 
     public required convenience init?(coder aDecoder: NSCoder) {
@@ -327,7 +318,7 @@ public class SMB2Manager: SMB2FileOperations, NSSecureCoding, Codable, NSCopying
                             let client = try connect(shareName: name, encrypted: encrypted, timeout: interval,
                                                      cancellation: cancellation)
                             try cancellation.check()
-                            return SMBSession(lifetime: SMBSessionLifetime(client: client, share: name, encrypted: encrypted), queue: q)
+                            return SMBSession(client: client, share: name, encrypted: encrypted, queue: q)
                         }
                         continuation.resume(with: result)
                     }

@@ -97,14 +97,14 @@ enum SMBFileTransfer {
 
 /// The stream's serial queue owns the file handle, offset and terminal state.
 final class SMB2StreamReadCursor: @unchecked Sendable {
-    let session: SMBSessionLifetime?
+    let session: SMBSession?
     let path: String
     let upperBound: Int64
     var file: SMB2FileHandle?
     var offset: Int64
     var finished = false
 
-    init(session: SMBSessionLifetime?, path: String, offset: Int64, upperBound: Int64) {
+    init(session: SMBSession?, path: String, offset: Int64, upperBound: Int64) {
         self.session = session
         self.path = path
         self.offset = offset

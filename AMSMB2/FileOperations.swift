@@ -22,11 +22,10 @@ public class SMB2FileOperations: NSObject, @unchecked Sendable {
     public typealias WriteProgressHandler = (@Sendable (_ bytes: Int64) -> Bool)?
 
     let q: DispatchQueue
-    let selectedSession: @Sendable () -> SMBSessionLifetime?
+    func selectedSession() -> SMBSession? { nil }
 
-    init(queue: DispatchQueue, session: @escaping @Sendable () -> SMBSessionLifetime?) {
+    init(queue: DispatchQueue) {
         q = queue
-        selectedSession = session
         super.init()
     }
 
@@ -53,7 +52,7 @@ public class SMB2FileOperations: NSObject, @unchecked Sendable {
         handler: @Sendable @escaping (_ client: SMB2Client) throws -> T
     ) {
         let task = SMBTaskOperation.caller
-        let session: SMBSessionLifetime
+        let session: SMBSession
         do {
             try task?.check()
             guard let selected = selectedSession() else { throw POSIXError(.ENOTCONN) }
