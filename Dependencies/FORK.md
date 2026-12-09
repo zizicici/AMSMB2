@@ -187,9 +187,7 @@ read stream).
   descriptor wakes a pending poll for forced teardown. Local I/O, user progress
   and completion handlers run outside the owner. The compatibility manager
   checks a cached connection with ECHO and publishes new shares after TREE_CONNECT.
-- `monitorItem` on a symlink fails (its `.link` arm is dead, no
-  open-as-reparse fallback); `uploadItem` surfaces a CocoaError for
-  unreachable sources.
+- `uploadItem` surfaces a CocoaError for unreachable sources.
 - C build surface: the CMake and SwiftPM shared libraries export the
   ARMv8 internals (like their other ~430 internal exports; autotools
   has a version script and does not), and on non-Apple non-Linux

@@ -1219,43 +1219,4 @@ public class SMB2FileOperations: NSObject, @unchecked Sendable {
             )
         }
     }
-
-    /// Monitor file/folder for changes and calls `completionHandler` when a change occurs.
-    ///
-    /// - Parameters:
-    ///   - path: Path of file or folder to be monitored for changes.
-    ///   - filter: Change types that will be monitored.
-    ///   - completionHandler: closure will be run after a change in montored file/folder.
-    func monitorItem(
-        atPath path: String,
-        for filter: SMB2FileChangeType,
-        completionHandler: @Sendable @escaping (_ result: Result<[SMB2FileChangeInfo], any Error>) -> Void
-    ) {
-        with(completionHandler: completionHandler) { client in
-            var options: FileDescriptor.OpenOptions = .sync
-            switch try client.stat(path).resourceType {
-            case .directory:
-                options.insert(.directory)
-            case .link:
-                options.insert(.symlink)
-            default:
-                break
-            }
-            let file = try SMB2FileHandle(path: path, .readOnly, options: options, on: client)
-            defer { try? file.close() }
-            return try file.changeNotify(for: filter)
-        }
-    }
-
-    /// Monitor file/folder for changes and returns when a change occurs.
-    ///
-    /// - Parameters:
-    ///   - path: Path of file or folder to be monitored for changes.
-    ///   - filter: Change types that will be monitored.
-    @discardableResult
-    func monitorItem(atPath path: String, for filter: SMB2FileChangeType) async throws -> [SMB2FileChangeInfo] {
-        try await SMBTaskOperation.run { completion in
-            monitorItem(atPath: path, for: filter, completionHandler: completion)
-        }
-    }
 }
