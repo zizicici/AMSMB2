@@ -131,10 +131,18 @@ extension SMB2CopyDirectory {
         client: SMB2Client, fromPath path: String, toPath: String, recursive: Bool,
         progress takeProgress: () throws -> SMB2FileOperations.ReadProgressHandler, serverSide: Bool
     ) throws {
-        let isDirectory = try client.statWithLinkFallback(path).isDirectory
+        let file: SMB2FileHandle?
+        do {
+            file = try SMB2FileHandle(forReadingAtPath: path, on: client)
+        } catch let error as POSIXError where [.EISDIR, .EACCES, .EPERM].contains(error.code) {
+            // Servers can reject the non-directory open before reporting the item's type.
+            guard try client.statWithLinkFallback(path).isDirectory else { throw error }
+            file = nil
+        }
+        defer { try? file?.close() }
         let progress = try takeProgress()
-        guard isDirectory else {
-            _ = try copyFile(client: client, from: path, to: toPath, serverSide: serverSide, progress: progress)
+        if let file {
+            _ = try copyFile(client: client, from: file, to: toPath, serverSide: serverSide, progress: progress)
             return
         }
 
@@ -149,7 +157,9 @@ extension SMB2CopyDirectory {
                 let fileProgress: SMB2FileOperations.ReadProgressHandler = progress.map { report in
                     { @Sendable [copied] bytes, _ in report(SMB2CopyDirectory.addBytes(copied, bytes), total) }
                 }
-                guard let bytes = try copyFile(client: client, from: path.appendingPath(entry.path), to: destination,
+                let source = try SMB2FileHandle(forReadingAtPath: path.appendingPath(entry.path), on: client)
+                defer { try? source.close() }
+                guard let bytes = try copyFile(client: client, from: source, to: destination,
                                                serverSide: serverSide, progress: fileProgress) else { return }
                 copied = SMB2CopyDirectory.addBytes(copied, bytes)
             }
@@ -157,11 +167,9 @@ extension SMB2CopyDirectory {
     }
 
     private static func copyFile(
-        client: SMB2Client, from path: String, to destination: String, serverSide: Bool,
+        client: SMB2Client, from source: SMB2FileHandle, to destination: String, serverSide: Bool,
         progress: SMB2FileOperations.ReadProgressHandler
     ) throws -> Int64? {
-        let source = try SMB2FileHandle(forReadingAtPath: path, on: client)
-        defer { try? source.close() }
         let size = Int64(clamping: try source.initialReadSize)
         // A rejected resume-key request must leave the destination uncreated.
         let key = try serverSide ? source.requestResumeKey() : nil

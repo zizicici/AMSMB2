@@ -15,6 +15,23 @@ import Glibc
 @testable import AMSMB2
 
 final class SMB2FileStatTests: XCTestCase {
+    func testFileCopyUsesTheDataOnlyHandleBeforeCreatingTheDestination() throws {
+        try withPeer(serve: { fd in
+            let peer = RemovalPeer(fd: fd)
+            try peer.open("source", handle: 1, access: .readData, share: [.read, .write], reparsePoint: false)
+            let key = try receivePacket(fd)
+            XCTAssertEqual(key.integer(at: 12, as: UInt16.self), UInt16(SMB2_IOCTL.rawValue))
+            XCTAssertEqual(key[72..<88], Data(repeating: 1, count: 16))
+            try sendPacket(fd, queryResponse(for: key, status: UInt32(SMB2_STATUS_ACCESS_DENIED), output: Data()))
+            try peer.close(handles: [1])
+        }) { client in
+            XCTAssertThrowsError(try SMB2CopyDirectory.copy(client: client, fromPath: "source", toPath: "copy",
+                                                            recursive: false, progress: { nil }, serverSide: true)) {
+                XCTAssertEqual(($0 as? POSIXError)?.code, .EACCES)
+            }
+        }
+    }
+
     func testRenameOpensTheLinkItselfAndReportsAnUnconfirmedClose() throws {
         try withPeer(serve: { fd in
             try RemovalPeer(fd: fd).open("source/link", handle: 1, access: .delete, share: [.read, .write, .delete])
