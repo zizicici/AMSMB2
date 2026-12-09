@@ -341,8 +341,7 @@ final class SMB2RegressionTests: XCTestCase {
         try original.write(to: url)
         defer { try? FileManager.default.removeItem(at: url) }
 
-        let output = try XCTUnwrap(OutputStream(url: url, append: false))
-        XCTAssertThrowsError(try output.copyContents(length: 100, chunkSize: 64, read: { _ in
+        XCTAssertThrowsError(try SMB2DownloadDestination.file(url).copyContents(length: 100, chunkSize: 64, read: { _ in
             throw POSIXError(.EIO)
         }, progress: nil)) { XCTAssertEqual(($0 as? POSIXError)?.code, .EIO) }
         XCTAssertEqual(try Data(contentsOf: url), original)

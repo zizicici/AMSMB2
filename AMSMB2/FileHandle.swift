@@ -93,8 +93,8 @@ final class SMB2FileHandle: @unchecked Sendable {
         try self.init(path, .readWrite, options: [.append] , on: client)
     }
 
-    convenience init(forOverwritingOrCreatingAtPath path: String, on client: SMB2Client) throws {
-        try self.init(writing: path, options: [.create, .truncate], on: client)
+    convenience init(forWritingOrCreatingAtPath path: String, on client: SMB2Client) throws {
+        try self.init(writing: path, options: .create, on: client)
     }
 
     convenience init(forWritingAtPath path: String, on client: SMB2Client) throws {

@@ -26,6 +26,8 @@ import SystemPackage
 ///
 /// Local upload and download URLs accept an empty host, `localhost`, the
 /// configured system hostname, or a numeric loopback address.
+/// Uploads and downloads replace existing files in place. After a transfer error,
+/// a partially written destination can contain new bytes followed by its original tail.
 ///
 /// - Warning: The `Codable` and `NSSecureCoding` conformances serialize the
 ///   password in plaintext. Do not persist encoded managers to disk or logs;
@@ -986,7 +988,7 @@ public class SMB2Manager: NSObject, NSSecureCoding, Codable, NSCopying, CustomRe
 
             let stream = OutputStream.toMemory()
             try self.read(
-                client: client, path: path, range: range, to: stream, progress: progress
+                client: client, path: path, range: range, to: .stream(stream), progress: progress
             )
             return try (stream.property(forKey: .dataWrittenToMemoryStreamKey) as? Data).unwrap()
         }
@@ -1546,14 +1548,7 @@ public class SMB2Manager: NSObject, NSSecureCoding, Codable, NSCopying, CustomRe
     ) {
         with(completionHandler: completionHandler) { client in
             let url = try url.localFileURLForTransfer()
-            guard let stream = OutputStream(url: url, append: false) else {
-                throw POSIXError(
-                    .ioError,
-                    description:
-                    "Could not create Stream from given URL, or given URL is not a local file."
-                )
-            }
-            try self.read(client: client, path: path, to: stream, progress: progress)
+            try self.read(client: client, path: path, to: .file(url), progress: progress)
         }
     }
 
@@ -1888,7 +1883,7 @@ extension SMB2Manager {
 
     private func read(
         client: SMB2Client, path: String, range: Range<Int64> = 0..<Int64.max,
-        to stream: OutputStream, progress: ReadProgressHandler
+        to destination: SMB2DownloadDestination, progress: ReadProgressHandler
     ) throws {
         let file = try SMB2FileHandle(forReadingAtPath: path, on: client)
         defer { try? file.close() }
@@ -1899,8 +1894,8 @@ extension SMB2Manager {
         let size = min(length, filesize - range.lowerBound)
 
         if size > 0 { try file.seek(offset: range.lowerBound, from: .start) }
-        try stream.copyContents(length: size, chunkSize: file.optimizedReadSize,
-                                read: file.read(length:), progress: progress)
+        try destination.copyContents(length: size, chunkSize: file.optimizedReadSize,
+                                     read: file.read(length:), progress: progress)
     }
 
     func write(
@@ -1916,7 +1911,7 @@ extension SMB2Manager {
             if offset != nil {
                 file = try SMB2FileHandle(forWritingAtPath: toPath, on: client)
             } else if overwrite {
-                file = try SMB2FileHandle(forOverwritingOrCreatingAtPath: toPath, on: client)
+                file = try SMB2FileHandle(forWritingOrCreatingAtPath: toPath, on: client)
             } else {
                 file = try SMB2FileHandle(forCreatingIfNotExistsAtPath: toPath, on: client)
             }
@@ -1931,6 +1926,11 @@ extension SMB2Manager {
                     break
                 }
                 count = try stream.read(into: &buffer)
+            }
+            // The local source can be another name for this remote file.
+            // Remove an old tail only after consuming the source or stopping at the caller's request.
+            if overwrite {
+                try file.resize(to: totalWritten)
             }
             try file.fsync()
             try file.close(requireAcknowledgement: true)

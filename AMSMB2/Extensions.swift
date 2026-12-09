@@ -269,6 +269,38 @@ extension CharacterSet {
     static let pathSeparator = CharacterSet(charactersIn: "/\\")
 }
 
+enum SMB2DownloadDestination {
+    case stream(OutputStream)
+    case file(URL)
+
+    func copyContents(length: Int64, chunkSize: Int, read: (Int) throws -> Data,
+                      progress: SMB2Manager.ReadProgressHandler) throws {
+        func readChunk(remaining: Int64) throws -> Data {
+            try read(Int(min(remaining, Int64(chunkSize))))
+        }
+
+        // A source read can still fail after the remote file was opened and sized.
+        var data = length > 0 ? try readChunk(remaining: length) : Data()
+        func copy(write: (Data) throws -> Void) throws -> Int64 {
+            var written: Int64 = 0
+            while !data.isEmpty {
+                try write(data)
+                written += Int64(data.count)
+                guard progress?(written, length) != false, written < length else { break }
+                data = try readChunk(remaining: length - written)
+            }
+            return written
+        }
+
+        switch self {
+        case let .stream(stream):
+            try stream.withOpenStream { _ = try copy(write: stream.writeAll) }
+        case let .file(url):
+            try url.writeDownloadedFile(copy)
+        }
+    }
+}
+
 extension URL {
     /// Foundation file streams can ignore a nonlocal authority and open the same path on this machine.
     func localFileURLForTransfer() throws -> URL {
@@ -280,6 +312,25 @@ extension URL {
         guard let host = parts.host, Self.isLocalFileHost(host) else { throw POSIXError(.EINVAL) }
         parts.host = ""
         return try parts.url.unwrap()
+    }
+
+    func writeDownloadedFile(_ copy: ((Data) throws -> Void) throws -> Int64) throws {
+        let file = try withUnsafeFileSystemRepresentation {
+            try FileDescriptor.open($0.unwrap(), .writeOnly, options: [.create, .closeOnExec],
+                                    permissions: [.ownerReadWrite, .groupReadWrite, .otherReadWrite])
+        }
+        try file.closeAfter {
+            var info = stat()
+            guard fstat(file.rawValue, &info) == 0 else {
+                throw POSIXError(Errno(rawValue: errno), description: nil)
+            }
+            let handle = FileHandle(fileDescriptor: file.rawValue, closeOnDealloc: false)
+            let written = try copy { try handle.write(contentsOf: $0) }
+            // Preserve links to this inode. A mounted SMB path can refer to our source.
+            if info.st_mode & S_IFMT == S_IFREG, info.st_size > written {
+                try handle.truncate(atOffset: UInt64(written))
+            }
+        }
     }
 
     private static func isLocalFileHost(_ host: String) -> Bool {

@@ -42,26 +42,6 @@ extension InputStream {
 }
 
 extension OutputStream {
-    func copyContents(length: Int64, chunkSize: Int, read: (Int) throws -> Data,
-                      progress: SMB2Manager.ReadProgressHandler) throws {
-        func readChunk(remaining: Int64) throws -> Data {
-            try read(Int(min(remaining, Int64(chunkSize))))
-        }
-
-        // Opening a file output stream truncates it. The first read can fail
-        // even after the server has opened the source and returned its size.
-        var data = length > 0 ? try readChunk(remaining: length) : Data()
-        try withOpenStream {
-            var written: Int64 = 0
-            while !data.isEmpty {
-                try writeAll(data)
-                written += Int64(data.count)
-                guard progress?(written, length) != false, written < length else { break }
-                data = try readChunk(remaining: length - written)
-            }
-        }
-    }
-
     func writeAll(_ data: Data) throws {
         try data.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
             let bytes = raw.bindMemory(to: UInt8.self)
