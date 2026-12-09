@@ -96,12 +96,13 @@ final class SMBSessionLifetime: @unchecked Sendable {
             lock.unlock()
             return
         }
-        phase = .closed(error)
+        let gracefulError = forced ? POSIXError(.ECANCELED) : error
+        phase = .closed(gracefulError)
         let pending = waiters
         waiters.removeAll()
         lock.unlock()
         for waiter in pending {
-            waiter.finish(forced && waiter.graceful ? POSIXError(.ECANCELED) : error)
+            waiter.finish(waiter.graceful ? gracefulError : nil)
         }
     }
 }

@@ -35,7 +35,7 @@ enum SMB2Directory {
             do {
                 try directory.close(since: start)
             } catch POSIXError.ETIMEDOUT {
-                DispatchQueue.global().async { try? directory.close() }
+                client.enqueueNative { try? directory.close() }
             } catch {
                 // close() tears down the session when a submitted CLOSE fails.
             }

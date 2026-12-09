@@ -83,6 +83,18 @@ final class SMB2LifetimeTests: XCTestCase {
         XCTAssertEqual(poll(&event, 1, 0), 0)
     }
 
+    func testGracefulCloseAfterForcedCloseCannotConfirmLogoff() async throws {
+        let (client, peer) = try makeClient()
+        defer { _ = close(peer) }
+        let session = SMBSession(lifetime: .init(client: client, share: "test", encrypted: false), queue: .global())
+        try await session.close(gracefully: false)
+        try await session.close(gracefully: false)
+        do {
+            try await session.close()
+            XCTFail("A local close cannot confirm the server's logoff")
+        } catch { XCTAssertEqual((error as? POSIXError)?.code, .ECANCELED) }
+    }
+
     func testOpenAccessMatchesReadListAndTruncateOperations() throws {
         let (client, peer) = try makeClient()
         let finished = expectation(description: "checked requested access")

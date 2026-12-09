@@ -438,6 +438,11 @@ public class SMB2Manager: SMB2FileOperations, NSSecureCoding, Codable, NSCopying
                             do { try await session.close(gracefully: true, allowAlreadyClosed: session !== current) }
                             catch { if failure == nil { failure = error } }
                         }
+                        // A released stream or retired connect may still have native cleanup queued.
+                        let transports = cancellation.cancel(on: q)
+                        await withCheckedContinuation { continuation in
+                            transports.notify(queue: q) { continuation.resume() }
+                        }
                         let pending = clientLock.withLock { draining.removeValue(forKey: id) }
                         pending?.finish(failure)
                     }

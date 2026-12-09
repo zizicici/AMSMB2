@@ -135,7 +135,6 @@ final class SMB2Client: @unchecked Sendable {
         // full timeout on whatever thread drops the last reference. Any
         // open handles are freed by the destroy sweep.
         destroyContext()
-        cancellation.unregisterTransport(self)
     }
 
     func destroyContext() {
@@ -145,6 +144,7 @@ final class SMB2Client: @unchecked Sendable {
             guard let context else { return }
             self.context = nil
             smb2_destroy_context(context)
+            cancellation.unregisterTransport(self)
         }
     }
 

@@ -96,12 +96,12 @@ final class SMB2StreamReadCursor: @unchecked Sendable {
     }
 
     deinit {
-        // A consumer that abandons the stream mid-way never pulls again, so
-        // finish() may never run. Close asynchronously here — never block
-        // the releasing thread, close can wait on the context lock behind
-        // an in-flight read.
-        if let file {
-            DispatchQueue.global().async { try? file.close() }
+        // Bind cleanup to the same session before dropping the cursor. A graceful
+        // close already in progress will release the remaining native handles.
+        guard let file, let session, (try? session.begin()) != nil else { return }
+        session.client.enqueueNative {
+            defer { session.operations.leave() }
+            try? file.close()
         }
     }
 
