@@ -113,9 +113,7 @@ final class SMB2FileHandle: @unchecked Sendable {
 
     convenience init(
         path: String,
-        impersonation: ImpersonationLevel = .impersonation,
-        desiredAccess: Access = [.read, .write, .synchronize],
-        fileAttributes: Attributes = [],
+        desiredAccess: Access,
         shareAccess: ShareAccess = [.read, .write],
         createDisposition: CreateDisposition,
         createOptions: CreateOptions = [], since start: TimeInterval? = nil, on client: SMB2Client
@@ -126,9 +124,8 @@ final class SMB2FileHandle: @unchecked Sendable {
                 context, cbPtr -> UnsafeMutablePointer<smb2_pdu>? in
                 var req = smb2_create_request()
                 req.requested_oplock_level = UInt8(SMB2_OPLOCK_LEVEL_NONE)
-                req.impersonation_level = impersonation.rawValue
+                req.impersonation_level = UInt32(SMB2_IMPERSONATION_IMPERSONATION)
                 req.desired_access = desiredAccess.rawValue
-                req.file_attributes = fileAttributes.rawValue
                 req.share_access = shareAccess.rawValue
                 req.create_disposition = createDisposition.rawValue
                 req.create_options = createOptions.rawValue
@@ -139,21 +136,6 @@ final class SMB2FileHandle: @unchecked Sendable {
         try self.init(fileDescriptor: result.rawValue, on: client)
     }
     
-    convenience init(
-        path: String, _ mode: FileDescriptor.AccessMode,
-        options: FileDescriptor.OpenOptions = .init(),
-        on client: SMB2Client
-    ) throws {
-        try self.init(
-            path: path,
-            desiredAccess: .init(mode, options: options),
-            shareAccess: .init(mode),
-            createDisposition: .init(options: options),
-            createOptions: .init(options: options),
-            on: client
-        )
-    }
-
     init(fileDescriptor: smb2_file_id, on client: SMB2Client) throws {
         self.client = client
         var fileDescriptor = fileDescriptor
@@ -562,34 +544,11 @@ extension SMB2FileHandle {
         static let noScrubData = Self(rawValue: SMB2_FILE_ATTRIBUTE_NO_SCRUB_DATA)
     }
     
-    struct ImpersonationLevel: RawRepresentable, Hashable, Sendable {
-        var rawValue: UInt32
-        
-        static let anonymous = Self(rawValue: SMB2_IMPERSONATION_ANONYMOUS)
-        static let identification = Self(rawValue: SMB2_IMPERSONATION_IDENTIFICATION)
-        static let impersonation = Self(rawValue: SMB2_IMPERSONATION_IMPERSONATION)
-        static let delegate = Self(rawValue: SMB2_IMPERSONATION_DELEGATE)
-    }
-    
     struct Access: OptionSet, Sendable {
         var rawValue: UInt32
         
         init(rawValue: UInt32) {
             self.rawValue = rawValue
-        }
-        
-        init(_ mode: FileDescriptor.AccessMode, options: FileDescriptor.OpenOptions) {
-            switch mode {
-            case .readWrite:
-                self = [.read, .write, .delete]
-            case .writeOnly:
-                self = [.write, .delete]
-            default:
-                self = [.read]
-            }
-            if options.contains(.sync) {
-                insert(.synchronize)
-            }
         }
         
         /* Access mask common to all objects */
@@ -634,17 +593,6 @@ extension SMB2FileHandle {
         
         init(rawValue: UInt32) {
             self.rawValue = rawValue
-        }
-        
-        init(_ mode: FileDescriptor.AccessMode) {
-            switch mode {
-            case .readWrite:
-                self = [.read, .write]
-            case .writeOnly:
-                self = [.write]
-            default:
-                self = [.read]
-            }
         }
         
         static let read = Self(rawValue: SMB2_FILE_SHARE_READ)
@@ -702,53 +650,12 @@ extension SMB2FileHandle {
     }
     
     struct CreateOptions: OptionSet, Sendable {
-        var rawValue: UInt32
-        
-        init(rawValue: UInt32) {
-            self.rawValue = rawValue
-        }
-        
-        init(options: FileDescriptor.OpenOptions) {
-            self = []
-            if options.contains(.directory) {
-                insert(.directoryFile)
-            }
-            // FILE_NO_INTERMEDIATE_BUFFERING is invalid on directories
-            // per MS-FSCC §2.1.5.1; Windows enforces this strictly and
-            // rejects the CREATE with STATUS_INVALID_PARAMETER when
-            // both FILE_DIRECTORY_FILE and FILE_NO_INTERMEDIATE_BUFFERING
-            // are present on the same open. Suppress the buffering flag
-            // when O_DIRECTORY is also set so callers don't have to
-            // remember the constraint at every directory open site.
-            if options.contains(.sync) && !options.contains(.directory) {
-                insert(.noIntermediateBuffering)
-            }
-            if options.contains(.symlink) {
-                insert(.openReparsePoint)
-            }
-        }
-        
+        let rawValue: UInt32
+
         static let directoryFile = Self(rawValue: SMB2_FILE_DIRECTORY_FILE)
-        static let writeThrough = Self(rawValue: SMB2_FILE_WRITE_THROUGH)
-        static let sequentialOnly = Self(rawValue: SMB2_FILE_SEQUENTIAL_ONLY)
-        static let noIntermediateBuffering = Self(rawValue: SMB2_FILE_NO_INTERMEDIATE_BUFFERING)
-        static let synchronousIOAlert = Self(rawValue: SMB2_FILE_SYNCHRONOUS_IO_ALERT)
-        static let synchronousIONonAlert = Self(rawValue: SMB2_FILE_SYNCHRONOUS_IO_NONALERT)
         static let nonDirectoryFile = Self(rawValue: SMB2_FILE_NON_DIRECTORY_FILE)
-        static let completeIfOplocked = Self(rawValue: SMB2_FILE_COMPLETE_IF_OPLOCKED)
-        static let noEAKnowledge = Self(rawValue: SMB2_FILE_NO_EA_KNOWLEDGE)
-        static let randomAccess = Self(rawValue: SMB2_FILE_RANDOM_ACCESS)
-        static let deleteOnClose = Self(rawValue: SMB2_FILE_DELETE_ON_CLOSE)
-        static let openByFileID = Self(rawValue: SMB2_FILE_OPEN_BY_FILE_ID)
-        static let openForBackupIntent = Self(rawValue: SMB2_FILE_OPEN_FOR_BACKUP_INTENT)
-        static let noCompression = Self(rawValue: SMB2_FILE_NO_COMPRESSION)
-        static let openRemoteInstance = Self(rawValue: SMB2_FILE_OPEN_REMOTE_INSTANCE)
-        static let openRequiringOplock = Self(rawValue: SMB2_FILE_OPEN_REQUIRING_OPLOCK)
-        static let disallowExclusive = Self(rawValue: SMB2_FILE_DISALLOW_EXCLUSIVE)
-        static let reserveOpfilter = Self(rawValue: SMB2_FILE_RESERVE_OPFILTER)
+        static let noIntermediateBuffering = Self(rawValue: SMB2_FILE_NO_INTERMEDIATE_BUFFERING)
         static let openReparsePoint = Self(rawValue: SMB2_FILE_OPEN_REPARSE_POINT)
-        static let openNoRecall = Self(rawValue: SMB2_FILE_OPEN_NO_RECALL)
-        static let openForFreeSpaceQuery = Self(rawValue: SMB2_FILE_OPEN_FOR_FREE_SPACE_QUERY)
     }
 }
 

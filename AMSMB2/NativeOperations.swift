@@ -153,7 +153,8 @@ extension SMB2Client {
             throw POSIXError(.invalidArgument, description: "Symbolic link target is too long.")
         }
         let file = try SMB2FileHandle(
-            path: path, .readWrite, options: [.create, .exclusiveCreate, .symlink, .sync], on: self
+            path: path, desiredAccess: [.read, .write, .delete, .synchronize], shareAccess: [.read, .write],
+            createDisposition: .create, createOptions: [.noIntermediateBuffering, .openReparsePoint], on: self
         )
         defer { try? file.close() }
         let reparse = IOCtl.SymbolicLinkReparse(path: wireTarget, isRelative: !isAbsolute)

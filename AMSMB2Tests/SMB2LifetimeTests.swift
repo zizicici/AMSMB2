@@ -29,6 +29,12 @@ final class SMB2LifetimeTests: XCTestCase {
         let link = Task { try await session.createSymbolicLink(atPath: "link", withDestinationPath: "target") }
         let create = try receivePacket(peer)
         XCTAssertEqual(create.number(at: 12, UInt16.self), UInt16(SMB2_CREATE.rawValue))
+        let read = SMB2_FILE_READ_DATA | SMB2_FILE_READ_ATTRIBUTES | SMB2_FILE_READ_EA | SMB2_READ_CONTROL
+        let write = SMB2_FILE_WRITE_DATA | SMB2_FILE_APPEND_DATA | SMB2_FILE_WRITE_ATTRIBUTES | SMB2_FILE_WRITE_EA
+        XCTAssertEqual(create.number(at: 88, UInt32.self), UInt32(read | write | SMB2_DELETE | SMB2_SYNCHRONIZE))
+        XCTAssertEqual(create.number(at: 96, UInt32.self), UInt32(SMB2_FILE_SHARE_READ | SMB2_FILE_SHARE_WRITE))
+        XCTAssertEqual(create.number(at: 100, UInt32.self), UInt32(SMB2_FILE_CREATE))
+        XCTAssertEqual(create.number(at: 104, UInt32.self), UInt32(SMB2_FILE_NO_INTERMEDIATE_BUFFERING | SMB2_FILE_OPEN_REPARSE_POINT))
         link.cancel()
         let fileID = Data((1...16).map(UInt8.init))
         var created = Data(repeating: 0, count: 88)
@@ -213,11 +219,15 @@ final class SMB2LifetimeTests: XCTestCase {
         DispatchQueue.global().async {
             defer { _ = close(peer); finished.fulfill() }
             do {
-                for access in [SMB2_FILE_READ_DATA, SMB2_FILE_READ_DATA | SMB2_FILE_READ_ATTRIBUTES,
-                               SMB2_FILE_LIST_DIRECTORY, SMB2_FILE_WRITE_DATA] {
+                let opens = [(SMB2_FILE_READ_DATA, SMB2_FILE_NON_DIRECTORY_FILE),
+                             (SMB2_FILE_READ_DATA | SMB2_FILE_READ_ATTRIBUTES, SMB2_FILE_NON_DIRECTORY_FILE),
+                             (SMB2_FILE_LIST_DIRECTORY, SMB2_FILE_DIRECTORY_FILE),
+                             (SMB2_FILE_WRITE_DATA, SMB2_FILE_NON_DIRECTORY_FILE)]
+                for (access, options) in opens {
                     let request = try receivePacket(peer)
                     XCTAssertEqual(request.number(at: 12, UInt16.self), UInt16(SMB2_CREATE.rawValue))
                     XCTAssertEqual(request.number(at: 88, UInt32.self), UInt32(access))
+                    XCTAssertEqual(request.number(at: 104, UInt32.self), UInt32(options))
                     var reply = response(for: request)
                     reply.put(UInt32(SMB2_STATUS_ACCESS_DENIED), at: 8)
                     reply.append(contentsOf: [9, 0, 0, 0, 0, 0, 0, 0])
