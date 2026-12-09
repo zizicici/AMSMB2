@@ -296,9 +296,8 @@ public class SMB2FileOperations: NSObject, @unchecked Sendable {
                 createDisposition: .open,
                 on: client
             )
-            defer { try? file.close() }
-            // Serialize the flag read and full-word replacement on this connection.
-            try client.withThreadSafeContext { _ in
+            // This operation runs on the native owner through the flag read and replacement.
+            try file.withAcknowledgedClose {
                 // The wire field is a full replacement (0 = leave unchanged), so
                 // merge the caller's flags into the file's current word instead
                 // of clobbering flags the dictionary does not mention.
@@ -315,7 +314,6 @@ public class SMB2FileOperations: NSObject, @unchecked Sendable {
                 }
                 try file.set(times: times, attributes: word)
             }
-            try file.close(requireAcknowledgement: true)
         }
     }
 

@@ -156,17 +156,15 @@ extension SMB2Client {
             path: path, desiredAccess: [.read, .write, .delete, .synchronize], shareAccess: [.read, .write],
             createDisposition: .create, createOptions: [.noIntermediateBuffering, .openReparsePoint], on: self
         )
-        defer { try? file.close() }
-        let reparse = IOCtl.SymbolicLinkReparse(path: wireTarget, isRelative: !isAbsolute)
-        do {
-            try file.setReparsePoint(reparse)
-        } catch {
-            // CREATE succeeded. Even a cancelled task must remove its placeholder
-            // through the original handle before reporting the reparse error.
-            try? SMBTaskOperation.$current.withValue(nil) { try file.deleteAndClose() }
-            throw error
+        try file.withAcknowledgedClose {
+            do {
+                try file.setReparsePoint(IOCtl.SymbolicLinkReparse(path: wireTarget, isRelative: !isAbsolute))
+            } catch {
+                // Roll back the new file through its original handle, even after task cancellation.
+                try? SMBTaskOperation.$current.withValue(nil) { try file.markForDeletion() }
+                throw error
+            }
         }
-        try file.close(requireAcknowledgement: true)
     }
 }
 
@@ -198,9 +196,10 @@ extension SMB2Client {
                 path: path, desiredAccess: [.delete, .fileReadAttributes], shareAccess: [.read, .write, .delete],
                 createDisposition: .open, createOptions: .openReparsePoint, on: self
             )
-            defer { try? file.close() }
-            guard try file.fstat().resourceType == .link else { throw POSIXError(.ESTALE) }
-            try file.deleteAndClose()
+            try file.withAcknowledgedClose {
+                guard try file.fstat().resourceType == .link else { throw POSIXError(.ESTALE) }
+                try file.markForDeletion()
+            }
         }
     }
 
@@ -216,8 +215,6 @@ extension SMB2Client {
 
     func resize(_ path: String, to newSize: UInt64) throws {
         let file = try SMB2FileHandle(forWritingAtPath: path, on: self)
-        defer { try? file.close() }
-        try file.resize(to: newSize)
-        try file.close(requireAcknowledgement: true)
+        try file.withAcknowledgedClose { try file.resize(to: newSize) }
     }
 }

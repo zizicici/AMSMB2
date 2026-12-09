@@ -199,9 +199,23 @@ final class SMB2FileHandle: @unchecked Sendable {
         }
     }
 
+    /// A mutation succeeds only after the server confirms CLOSE. Preserve an earlier operation error.
+    func withAcknowledgedClose<T>(_ operation: () throws -> T) throws -> T {
+        let result: T
+        do { result = try operation() }
+        catch {
+            try? close()
+            throw error
+        }
+        try close(requireAcknowledgement: true)
+        return result
+    }
+
     func deleteAndClose() throws {
-        // A failed disposition still leaves an open handle to release.
-        defer { try? close() }
+        try withAcknowledgedClose { try markForDeletion() }
+    }
+
+    func markForDeletion() throws {
         try client.async_await_pdu { context, callback in
             var request = smb2_set_info_request()
             request.file_id = smb2_get_file_id(try self.handle.unwrap()).pointee
@@ -213,7 +227,6 @@ final class SMB2FileHandle: @unchecked Sendable {
                 return smb2_cmd_set_info_async(context, &request, SMB2Client.generic_handler, callback)
             }
         }
-        try close(requireAcknowledgement: true)
     }
 
     func fstat() throws -> smb2_stat_64 {

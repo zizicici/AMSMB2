@@ -309,6 +309,38 @@ final class SMB2LifetimeTests: XCTestCase {
         try SMBFileTransfer.write(client: client, input: { (Data([7]), nil) }, toPath: "existing", offset: 3)
     }
 
+    func testMutationPreservesItsErrorAndOtherwiseReportsCloseFailure() throws {
+        for setInfoFails in [false, true] {
+            let (client, peer) = try makeClient()
+            let file = try SMB2FileHandle(fileDescriptor: UUID().uuid, on: client)
+            let finished = expectation(description: "server rejected CLOSE")
+            DispatchQueue.global().async {
+                defer { _ = close(peer); finished.fulfill() }
+                do {
+                    for command in [SMB2_SET_INFO, SMB2_CLOSE] {
+                        let request = try receivePacket(peer)
+                        XCTAssertEqual(request.number(at: 12, UInt16.self), UInt16(command.rawValue))
+                        var reply = response(for: request)
+                        if command == SMB2_CLOSE || setInfoFails {
+                            let status = command == SMB2_CLOSE ? SMB2_STATUS_ACCESS_DENIED : SMB2_STATUS_DISK_FULL
+                            reply.put(UInt32(status), at: 8)
+                            reply.append(contentsOf: [9, 0, 0, 0, 0, 0, 0, 0])
+                        } else {
+                            reply.append(contentsOf: [2, 0])
+                        }
+                        var length = UInt32(reply.count).bigEndian
+                        try sendAll(peer, withUnsafeBytes(of: &length) { Data($0) } + reply)
+                    }
+                } catch { XCTFail("Mutation peer: \(error)") }
+            }
+            XCTAssertThrowsError(try file.withAcknowledgedClose { try file.resize(to: 5) }) {
+                XCTAssertEqual(($0 as? POSIXError)?.code, setInfoFails ? .ENOSPC : .EACCES)
+            }
+            XCTAssertFalse(client.isActive)
+            wait(for: [finished], timeout: 5)
+        }
+    }
+
     func testLostSessionCannotConfirmAFileClose() throws {
         let (client, peer) = try makeClient()
         defer { _ = close(peer) }

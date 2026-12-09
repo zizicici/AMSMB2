@@ -164,31 +164,31 @@ extension SMB2CopyDirectory {
         // A rejected resume-key request must leave the destination uncreated.
         let key = try serverSide ? source.requestResumeKey() : nil
         let target = try SMB2FileHandle(forCreatingIfNotExistsAtPath: destination, on: client)
-        defer { try? target.close() }
-        let preferredSize = serverSide ? min(SMB2FileHandle.optimizedWriteSize(on: client), 1 << 20) : source.optimizedReadSize
-        var serverLimit: UInt32?
-        var range = SMBTransferRange(end: size)
-        var shouldContinue = true
-        while shouldContinue, range.offset < size {
-            if let key {
-                let length = UInt32(range.nextLength(upTo: serverLimit.map(Int.init) ?? preferredSize))
-                let offset = UInt64(range.offset)
-                let chunk = smb2_srv_copychunk(source_offset: offset, target_offset: offset, length: length, reserved: 0)
-                if let limit = try target.copyChunk(chunk, resumeKey: key) {
-                    guard serverLimit == nil else { throw POSIXError(.EINVAL) }
-                    serverLimit = limit
-                    continue
+        return try target.withAcknowledgedClose {
+            let preferredSize = serverSide ? min(SMB2FileHandle.optimizedWriteSize(on: client), 1 << 20) : source.optimizedReadSize
+            var serverLimit: UInt32?
+            var range = SMBTransferRange(end: size)
+            var shouldContinue = true
+            while shouldContinue, range.offset < size {
+                if let key {
+                    let length = UInt32(range.nextLength(upTo: serverLimit.map(Int.init) ?? preferredSize))
+                    let offset = UInt64(range.offset)
+                    let chunk = smb2_srv_copychunk(source_offset: offset, target_offset: offset, length: length, reserved: 0)
+                    if let limit = try target.copyChunk(chunk, resumeKey: key) {
+                        guard serverLimit == nil else { throw POSIXError(.EINVAL) }
+                        serverLimit = limit
+                        continue
+                    }
+                    range.offset += Int64(length)
+                } else {
+                    guard let chunk = try range.read(upTo: preferredSize, requireFullLength: true, using: source.read(length:))
+                    else { break }
+                    _ = try target.write(toAbsoluteOffset: UInt64(chunk.offset), data: chunk.data)
                 }
-                range.offset += Int64(length)
-            } else {
-                guard let chunk = try range.read(upTo: preferredSize, requireFullLength: true, using: source.read(length:))
-                else { break }
-                _ = try target.write(toAbsoluteOffset: UInt64(chunk.offset), data: chunk.data)
+                shouldContinue = progress?(range.offset, size) != false
             }
-            shouldContinue = progress?(range.offset, size) != false
+            if !serverSide { try target.fsync() }
+            return shouldContinue ? range.offset : nil
         }
-        if !serverSide { try target.fsync() }
-        try target.close(requireAcknowledgement: true)
-        return shouldContinue ? range.offset : nil
     }
 }

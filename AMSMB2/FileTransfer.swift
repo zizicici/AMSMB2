@@ -71,10 +71,10 @@ enum SMBFileTransfer {
     }
 
     static func withUploadFile(_ file: SMB2FileHandle, write: (SMB2FileHandle) throws -> Void) throws {
-        defer { try? file.close() }
-        try write(file)
-        try file.fsync()
-        try file.close(requireAcknowledgement: true)
+        try file.withAcknowledgedClose {
+            try write(file)
+            try file.fsync()
+        }
     }
 
     static func writeChunks(
