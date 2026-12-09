@@ -24,69 +24,36 @@ dependencies: [
 ]
 ```
 
-## Usage
+## Sessions
 
-Just read inline help to find what each function does. It's straightforward. It's thread safe.
+The package requires Swift 6.2 or later. The minimum deployment versions are iOS 14, macOS 11, macCatalyst 14, tvOS 14, watchOS 7 and visionOS 1.
 
-To do listing files in directory and file operations you must use this template:
+Use `openSession(name:encrypted:)` to open an independent connection to a share. Each file operation and download stream stays bound to that connection. You can open multiple sessions from a manager with the same credentials.
 
 ```swift
 import AMSMB2
+import Foundation
 
-class SMBClient: @unchecked Sendable {
-    /// connect to: `smb://guest@XXX.XXX.XX.XX/share`
-    
-    let serverURL = URL(string: "smb://XXX.XXX.XX.XX")!
-    let credential = URLCredential(user: "guest", password: "", persistence: URLCredential.Persistence.forSession)
-    let share = "share"
-    
-    lazy private var client = SMB2Manager(url: self.serverURL, credential: self.credential)!
-    
-    private func connect() async throws -> SMB2Manager {
-        // AMSMB2 can handle queueing connection requests
-        try await client.connectShare(name: self.share)
-        return self.client
-    }
-    
-    func listDirectory(path: String) {
-        Task {
-            do {
-                let client = try await connect()
-                let files = try await client.contentsOfDirectory(atPath: path)
-                for entry in files {
-                    print(
-                        "name:", entry[.nameKey] as! String,
-                        ", path:", entry[.pathKey] as! String,
-                        ", type:", entry[.fileResourceTypeKey] as! URLFileResourceType,
-                        ", size:", entry[.fileSizeKey] as! Int64,
-                        ", modified:", entry[.contentModificationDateKey] as! Date,
-                        ", created:", entry[.creationDateKey] as! Date)
-                }
-            } catch {
-                print(error)
-            }
-        }
-    }
-    
-    func moveItem(path: String, to toPath: String) {
-        Task {
-            do {
-                let client = try await self.connect()
-                try await client.moveItem(atPath: path, toPath: toPath)
-                print("\(path) moved successfully.")
-                
-                // Disconnecting is optional, it will be called eventually
-                // when `AMSMB2` object is freed.
-                // You may call it explicitly to detect errors.
-                try await client.disconnectShare()
-            } catch {
-                print(error)
-            }
-        }
+func listFiles(on manager: SMB2Manager, share: String) async throws -> [String] {
+    let session = try await manager.openSession(name: share)
+    do {
+        let entries = try await session.contentsOfDirectory(atPath: "/")
+        try await session.close()
+        return entries.compactMap { $0[.nameKey] as? String }
+    } catch {
+        try? await session.close(gracefully: false)
+        throw error
     }
 }
-
 ```
+
+A graceful close finishes previously accepted transfers, including their final flush and close. An idle download stream keeps its place until the session closes. A forced close interrupts pending network waits, including waits with a disabled timeout. Cancelling a Swift file operation before its first native submission prevents it from reaching the server. An already submitted request retains its buffers until completion. Cancelling a transfer stops subsequent chunks.
+
+Async sequence uploads coalesce small elements into batches of up to one write chunk, capped at 4 MiB of unread ordinary data. A larger element is consumed in slices. The producer can hold one additional element while waiting for space. Downloads using `AsyncThrowingStream` read one chunk per pull.
+
+## Existing manager clients
+
+`SMB2Manager.connectShare`, `disconnectShare`, the Objective-C completion handlers and the archive formats remain available. Manager operations capture the selected session at submission. Calling `disconnectShare` retires the manager's selected connections. Sessions returned by `openSession` have their own lifetime and close independently.
 
 ## License
 

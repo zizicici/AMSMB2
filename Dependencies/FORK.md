@@ -182,7 +182,7 @@ read stream).
   `STATUS_LOGON_FAILURE` → ECONNREFUSED (both mislead; upstream
   mappings).
 - Recursive listing budgets (`recursiveListingMaxEntries` /
-  `recursiveListingMaxPathUTF16Count` in AMSMB2.swift) bound hostile
+  `recursiveListingMaxPathUTF16Count` in Directory.swift) bound hostile
   walk loops; the helper is unit-tested, the walk's invocation is not
   lockable without a lying-server mock.
 - Paths without a leading `/` are share-root-relative; the empty path
@@ -205,10 +205,10 @@ read stream).
   and cancels the producer. An SMB command already in flight continues until
   completion or its network timeout. With `timeout = 0`, a stalled network
   command can therefore also hold up a graceful disconnect indefinitely.
-- Each SMB exchange holds the per-client recursive lock across its blocking
-  poll. Concurrent operations on one connection can occupy multiple GCD
-  threads while waiting for that lock. A share switch publishes the new
-  client after a successful connect and echo.
+- One serial owner submits and services native requests per context. The interrupt
+  descriptor wakes a pending poll for forced teardown. Local I/O, user progress
+  and completion handlers run outside the owner. The compatibility manager
+  checks a cached connection with ECHO and publishes new shares after TREE_CONNECT.
 - `monitorItem` on a symlink fails (its `.link` arm is dead, no
   open-as-reparse fallback); `uploadItem` surfaces a CocoaError for
   unreachable sources.

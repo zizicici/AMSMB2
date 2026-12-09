@@ -31,18 +31,17 @@ make cleanlinuxtest
 
 ### Core Components
 
-- **SMB2Manager** ([AMSMB2.swift](AMSMB2/AMSMB2.swift)) - Public API class, thread-safe, supports NSSecureCoding/Codable. Manages connection lifecycle and exposes all file operations (list, read, write, copy, move, delete).
+- **SMB2Manager** ([AMSMB2.swift](AMSMB2/AMSMB2.swift)) holds credentials, creates independent sessions and coordinates the existing share-switching API. Its coding and Objective-C interfaces support existing callers.
+- **SMBSession** ([SMBSession.swift](AMSMB2/SMBSession.swift)) binds a share and a native client. Graceful close drains admitted operations. Forced close wakes pending requests.
+- **SMB2FileOperations** ([FileOperations.swift](AMSMB2/FileOperations.swift)) supplies the common file API. Transfers and progress callbacks run outside the native context owner.
+- **SMB2Client** ([Context.swift](AMSMB2/Context.swift)) owns the serial native executor, polling, callback lifetime and teardown. [NativeOperations.swift](AMSMB2/NativeOperations.swift) adapts the pinned C library's operations.
 
-- **SMB2Client** ([Context.swift](AMSMB2/Context.swift)) - Internal wrapper around libsmb2's `smb2_context`. Provides synchronous operations with thread-safe context access via `withThreadSafeContext()`.
+### Supporting modules
 
-- **SMB2FileHandle** ([FileHandle.swift](AMSMB2/FileHandle.swift)) - File handle abstraction for reading/writing. Supports various open modes (read, write, update, overwrite, create).
-
-### Supporting Modules
-
-- [Directory.swift](AMSMB2/Directory.swift) - Directory handle for enumeration
-- [Stream.swift](AMSMB2/Stream.swift) - InputStream/OutputStream implementations for streaming I/O
-- [Fsctl.swift](AMSMB2/Fsctl.swift) - Reparse-point codecs and IOCTL command/response plumbing (server-side copy itself lives in FileHandle.swift)
-- [ObjCCompat.swift](AMSMB2/ObjCCompat.swift) - Objective-C compatibility layer with completion handler-based APIs
+- [FileTransfer.swift](AMSMB2/FileTransfer.swift) and [Stream.swift](AMSMB2/Stream.swift) handle upload batches, download cursors and Foundation stream adaptation.
+- [Directory.swift](AMSMB2/Directory.swift), [CopyDirectory.swift](AMSMB2/CopyDirectory.swift) and [Removal.swift](AMSMB2/Removal.swift) implement bounded traversal, copy and deletion policy.
+- [FileHandle.swift](AMSMB2/FileHandle.swift) adapts native file handles, access rights, short I/O and remote close acknowledgement.
+- [ObjCCompat.swift](AMSMB2/ObjCCompat.swift) bridges manager operations to Objective-C.
 
 ### Dependencies
 

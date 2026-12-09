@@ -193,11 +193,11 @@ final class SMB2RemovalPlan {
             case let .visit(item):
                 guard item.type == .directory else { continue }
                 let path = ancestors.last?.path.appendingPath(item.name) ?? item.name
-                try SMB2Manager.checkRecursiveListingBudget(entries: count, pathUTF16Count: path.utf16.count)
+                try SMB2Directory.checkRecursiveListingBudget(entries: count, pathUTF16Count: path.utf16.count)
                 let directory = try item.open(at: path, on: client, deleting: false)
                 ancestors.append((path, item.originalHandle == nil ? directory : nil))
                 pending.append(.leave)
-                let children = try SMB2Directory.read(directory, on: client, maxEntries: SMB2Manager.recursiveListingMaxEntries - count)
+                let children = try SMB2Directory.read(directory, on: client, maxEntries: SMB2Directory.recursiveListingMaxEntries - count)
                 for child in children.reversed() where child.name != "." && child.name != ".." {
                     count += 1
                     pending.append(.visit(try Item(child.name, parent: path, stat: child.st, on: client)))

@@ -56,3 +56,59 @@ enum SMB2Directory {
     }
 
 }
+
+extension SMB2Directory {
+    /// Budget for one recursive listing. The walk depth is driven entirely
+    /// by the server's replies; without a bound a hostile server can keep
+    /// producing "directory" entries forever (the self-referential form
+    /// keeps the path constant, so a path cap alone never trips) or fan out
+    /// wide and exhaust memory. The path cap sits above what real servers
+    /// accept (~4 KiB, so honest trees never trip it) and also keeps the
+    /// client clear of the 16-bit CREATE NameLength wrap the C layer now
+    /// rejects; the entry cap matches the cost of listing a legitimately
+    /// enormous share.
+    static let recursiveListingMaxEntries = 1_000_000
+    static let recursiveListingMaxPathUTF16Count = 8_192
+
+    static func checkRecursiveListingBudget(entries: Int, pathUTF16Count: Int) throws {
+        if entries > recursiveListingMaxEntries {
+            throw POSIXError(
+                .fileTooLarge,
+                description: "Recursive listing exceeded \(recursiveListingMaxEntries) entries; the server may be hostile."
+            )
+        }
+        if pathUTF16Count > recursiveListingMaxPathUTF16Count {
+            throw POSIXError(
+                .invalidArgument,
+                description: "A path grew past \(recursiveListingMaxPathUTF16Count) UTF-16 characters during recursive listing."
+            )
+        }
+    }
+
+    /// Visit each directory before its descendants, in the order used by contentsOfDirectory.
+    static func map<T>(
+        client: SMB2Client, path: String, recursive: Bool,
+        transform: (String, SMB2DirectoryEntry) throws -> T
+    ) throws -> [T] {
+        var contents = [T]()
+        var pending = [""]
+        while let parent = pending.popLast() {
+            let current = parent.isEmpty ? path : path.appendingPath(parent, isDirectory: true)
+            if recursive {
+                try Self.checkRecursiveListingBudget(entries: contents.count, pathUTF16Count: current.utf16.count)
+            }
+            let entries = try read(
+                current.trimmedPath, on: client,
+                maxEntries: recursive ? Self.recursiveListingMaxEntries - contents.count : nil
+            )
+            var subdirectories = [String]()
+            for entry in entries where entry.name != "." && entry.name != ".." {
+                let relativePath = parent.isEmpty ? entry.name : parent + "/" + entry.name
+                contents.append(try transform(relativePath, entry))
+                if recursive, entry.st.isDirectory { subdirectories.append(relativePath) }
+            }
+            pending.append(contentsOf: subdirectories.reversed())
+        }
+        return contents
+    }
+}

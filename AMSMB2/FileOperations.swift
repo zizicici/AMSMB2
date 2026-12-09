@@ -108,7 +108,7 @@ public class SMB2FileOperations: NSObject, @unchecked Sendable {
         completionHandler: @Sendable @escaping (_ result: Result<[[URLResourceKey: any Sendable]], any Error>) -> Void
     ) {
         with(completionHandler: completionHandler) { client in
-            try self.mapDirectory(client: client, path: path, recursive: recursive) { relativePath, entry in
+            try SMB2Directory.map(client: client, path: path, recursive: recursive) { relativePath, entry in
                 var result: [URLResourceKey: any Sendable] = [
                     .nameKey: entry.name, .pathKey: path.appendingPath(relativePath, isDirectory: entry.st.isDirectory),
                 ]
@@ -444,7 +444,8 @@ public class SMB2FileOperations: NSObject, @unchecked Sendable {
         atPath path: String, recursive: Bool, completionHandler: SimpleCompletionHandler
     ) {
         with(completionHandler: completionHandler) { client in
-            try self.removeDirectory(client: client, path: path, recursive: recursive)
+            if recursive { try SMB2RemovalPlan(path, on: client, requireDirectory: true).remove() }
+            else { try client.rmdir(path) }
         }
     }
 
@@ -615,7 +616,7 @@ public class SMB2FileOperations: NSObject, @unchecked Sendable {
             }
 
             let stream = OutputStream.toMemory()
-            try self.read(
+            try SMBFileTransfer.read(
                 client: client, path: path, range: range, to: .stream(stream), progress: progress
             )
             return try (stream.property(forKey: .dataWrittenToMemoryStreamKey) as? Data).unwrap()
@@ -767,7 +768,7 @@ public class SMB2FileOperations: NSObject, @unchecked Sendable {
     ) {
         let data = (data as? Data) ?? Data(data)
         with(completionHandler: completionHandler) { client in
-            try self.write(
+            try SMBFileTransfer.write(
                 client: client, data: data, toPath: path,
                 progress: progress
             )
@@ -833,7 +834,7 @@ public class SMB2FileOperations: NSObject, @unchecked Sendable {
         }
         let data = (data as? Data) ?? Data(data)
         with(completionHandler: completionHandler) { client in
-            try self.write(
+            try SMBFileTransfer.write(
                 client: client, data: data, toPath: path,
                 offset: offset, progress: progress
             )
@@ -909,10 +910,10 @@ public class SMB2FileOperations: NSObject, @unchecked Sendable {
     ) {
         with(completionHandler: completionHandler) { client in
             try client.cancellation.withHandler(for: ObjectIdentifier(input), onCancel: { input.cancel() }) {
-                let length = Self.uploadChunkSize(chunkSize, client: client)
+                let length = SMBFileTransfer.uploadChunkSize(chunkSize, client: client)
                 input.open(batchSize: length)
                 defer { input.close() }
-                try self.write(client: client, toPath: path, progress: progress) { _ in
+                try SMBFileTransfer.write(client: client, toPath: path, progress: progress) { _ in
                     try input.next(upTo: length)
                 }
             }
@@ -985,10 +986,9 @@ public class SMB2FileOperations: NSObject, @unchecked Sendable {
         progress: ReadProgressHandler, completionHandler: SimpleCompletionHandler
     ) {
         with(completionHandler: completionHandler) { client in
-            try self.recursiveCopyIterator(
+            try SMB2CopyDirectory.copy(
                 client: client, fromPath: path, toPath: toPath, recursive: recursive,
-                progress: progress,
-                handle: self.copyContentsOfFile(client:fromPath:toPath:progress:)
+                progress: progress, serverSide: false
             )
         }
     }
@@ -1014,10 +1014,9 @@ public class SMB2FileOperations: NSObject, @unchecked Sendable {
         progress: ReadProgressHandler, completionHandler: SimpleCompletionHandler
     ) {
         with(completionHandler: completionHandler) { client in
-            try self.recursiveCopyIterator(
+            try SMB2CopyDirectory.copy(
                 client: client, fromPath: path, toPath: toPath, recursive: recursive,
-                progress: progress,
-                handle: self.copyFile(client:fromPath:toPath:progress:)
+                progress: progress, serverSide: true
             )
         }
     }
@@ -1108,8 +1107,8 @@ public class SMB2FileOperations: NSObject, @unchecked Sendable {
                     return info.st_mode & S_IFMT == S_IFREG ? UInt64(exactly: info.st_size) : nil
                 }
                 let initialSize = try regularFileSize()
-                var buffer = Data(count: Self.uploadChunkSize(client: client))
-                try self.write(client: client, toPath: toPath, overwrite: overwrite, progress: progress, next: { offset in
+                var buffer = Data(count: SMBFileTransfer.uploadChunkSize(client: client))
+                try SMBFileTransfer.write(client: client, toPath: toPath, overwrite: overwrite, progress: progress, next: { offset in
                     let count = try buffer.withUnsafeMutableBytes { try source.read(into: $0) }
                     // Some virtual files report a nominal size. Confirm a real shrink on the same descriptor.
                     if count == 0, let initialSize, offset < initialSize,
@@ -1196,7 +1195,7 @@ public class SMB2FileOperations: NSObject, @unchecked Sendable {
     ) {
         with(completionHandler: completionHandler) { client in
             let url = try url.localFileURLForTransfer()
-            try self.read(client: client, path: path, to: .file(url), progress: progress)
+            try SMBFileTransfer.read(client: client, path: path, to: .file(url), progress: progress)
         }
     }
 
@@ -1260,309 +1259,6 @@ public class SMB2FileOperations: NSObject, @unchecked Sendable {
     func monitorItem(atPath path: String, for filter: SMB2FileChangeType) async throws -> [SMB2FileChangeInfo] {
         try await SMBTaskOperation.run { completion in
             monitorItem(atPath: path, for: filter, completionHandler: completion)
-        }
-    }
-}
-
-extension SMB2FileOperations {
-    /// Budget for one recursive listing. The walk depth is driven entirely
-    /// by the server's replies; without a bound a hostile server can keep
-    /// producing "directory" entries forever (the self-referential form
-    /// keeps the path constant, so a path cap alone never trips) or fan out
-    /// wide and exhaust memory. The path cap sits above what real servers
-    /// accept (~4 KiB, so honest trees never trip it) and also keeps the
-    /// client clear of the 16-bit CREATE NameLength wrap the C layer now
-    /// rejects; the entry cap matches the cost of listing a legitimately
-    /// enormous share.
-    static let recursiveListingMaxEntries = 1_000_000
-    static let recursiveListingMaxPathUTF16Count = 8_192
-
-    static func checkRecursiveListingBudget(entries: Int, pathUTF16Count: Int) throws {
-        if entries > recursiveListingMaxEntries {
-            throw POSIXError(
-                .fileTooLarge,
-                description: "Recursive listing exceeded \(recursiveListingMaxEntries) entries; the server may be hostile."
-            )
-        }
-        if pathUTF16Count > recursiveListingMaxPathUTF16Count {
-            throw POSIXError(
-                .invalidArgument,
-                description: "A path grew past \(recursiveListingMaxPathUTF16Count) UTF-16 characters during recursive listing."
-            )
-        }
-    }
-
-    /// Visit each directory before its descendants, in the order used by contentsOfDirectory.
-    private func mapDirectory<T>(
-        client: SMB2Client, path: String, recursive: Bool,
-        transform: (String, SMB2DirectoryEntry) throws -> T
-    ) throws -> [T] {
-        var contents = [T]()
-        var pending = [""]
-        while let parent = pending.popLast() {
-            let current = parent.isEmpty ? path : path.appendingPath(parent, isDirectory: true)
-            if recursive {
-                try Self.checkRecursiveListingBudget(entries: contents.count, pathUTF16Count: current.utf16.count)
-            }
-            let entries = try SMB2Directory.read(
-                current.trimmedPath, on: client,
-                maxEntries: recursive ? Self.recursiveListingMaxEntries - contents.count : nil
-            )
-            var subdirectories = [String]()
-            for entry in entries where entry.name != "." && entry.name != ".." {
-                let relativePath = parent.isEmpty ? entry.name : parent + "/" + entry.name
-                contents.append(try transform(relativePath, entry))
-                if recursive, entry.st.isDirectory { subdirectories.append(relativePath) }
-            }
-            pending.append(contentsOf: subdirectories.reversed())
-        }
-        return contents
-    }
-
-    private func recursiveCopyIterator(
-        client: SMB2Client, fromPath path: String, toPath: String, recursive: Bool,
-        progress: ReadProgressHandler,
-        handle: (SMB2Client, String, String, ReadProgressHandler) throws -> Int64?
-    ) throws {
-        guard try client.statWithLinkFallback(path).isDirectory else {
-            _ = try handle(client, path, toPath, progress)
-            return
-        }
-
-        let entries = try SMB2CopyDirectory.prepare(from: path, to: toPath, on: client) {
-            try mapDirectory(client: client, path: path, recursive: recursive) { relativePath, entry in
-                if entry.st.isDirectory {
-                    return .init(path: relativePath, kind: .directory(id: entry.st.smb2_ino))
-                }
-                var size = entry.st.smb2_size
-                if entry.st.resourceType == .link, progress != nil {
-                    let target = try SMB2FileHandle(forReadingAtPath: path.appendingPath(relativePath), on: client)
-                    defer { try? target.close() }
-                    size = try target.fstat().smb2_size
-                }
-                return .init(path: relativePath, kind: .file(size: Int64(clamping: size)))
-            }
-        }
-
-        let total = entries.reduce(Int64(0)) { sum, entry in
-            guard case let .file(size) = entry.kind else { return sum }
-            return SMB2CopyDirectory.addBytes(sum, size)
-        }
-        var copied: Int64 = 0
-        for entry in entries {
-            let destination = toPath.appendingPath(entry.path)
-            switch entry.kind {
-            case .directory:
-                try client.mkdir(destination)
-            case .file:
-                let fileProgress: ReadProgressHandler = progress.map { report in
-                    { @Sendable [copied] bytes, _ in report(SMB2CopyDirectory.addBytes(copied, bytes), total) }
-                }
-                guard let bytes = try handle(client, path.appendingPath(entry.path), destination, fileProgress)
-                else { return }
-                copied = SMB2CopyDirectory.addBytes(copied, bytes)
-            }
-        }
-    }
-
-    private func copyFile(
-        client: SMB2Client, fromPath path: String, toPath: String, progress: ReadProgressHandler
-    ) throws -> Int64? {
-        let fileSource = try SMB2FileHandle(forReadingAtPath: path, on: client)
-        defer { try? fileSource.close() }
-        let size = Int64(clamping: try fileSource.fstat().smb2_size)
-        let sourceKey = try fileSource.requestResumeKey()
-        let preferredSize = UInt32(min(SMB2FileHandle.optimizedWriteSize(on: client), 1_048_576))
-        let fileDest = try SMB2FileHandle(forCreatingIfNotExistsAtPath: toPath, on: client)
-        defer { try? fileDest.close() }
-        var serverLimit: UInt32?
-        var shouldContinue = true
-        var offset: UInt64 = 0
-        while offset < UInt64(size) {
-            let length = UInt32(min(UInt64(serverLimit ?? preferredSize), UInt64(size) - offset))
-            let chunk = smb2_srv_copychunk(source_offset: offset, target_offset: offset, length: length, reserved: 0)
-            if let limit = try fileDest.copyChunk(chunk, resumeKey: sourceKey) {
-                guard serverLimit == nil else { throw POSIXError(.EINVAL) }
-                serverLimit = limit
-                continue
-            }
-            offset += UInt64(length)
-            if progress?(Int64(offset), size) == false {
-                shouldContinue = false
-                break
-            }
-        }
-        try fileDest.close(requireAcknowledgement: true)
-        return shouldContinue ? size : nil
-    }
-
-    private func copyContentsOfFile(
-        client: SMB2Client, fromPath path: String, toPath: String, progress: ReadProgressHandler
-    ) throws -> Int64? {
-        let fileRead = try SMB2FileHandle(forReadingAtPath: path, on: client)
-        defer { try? fileRead.close() }
-        let size = Int64(clamping: try fileRead.fstat().smb2_size)
-        let fileWrite = try SMB2FileHandle(forCreatingIfNotExistsAtPath: toPath, on: client)
-        defer { try? fileWrite.close() }
-        let chunkSize = Int64(fileRead.optimizedReadSize)
-        var cancelled = false
-        var written: Int64 = 0
-        while written < size {
-            let data = try fileRead.read(length: Int(min(chunkSize, size - written)))
-            guard !data.isEmpty else {
-                throw POSIXError(.ioError, description: "The remote file ended before its reported size.")
-            }
-            written += Int64(try fileWrite.write(toAbsoluteOffset: UInt64(written), data: data))
-            if progress?(written, size) == false {
-                cancelled = true
-                break
-            }
-        }
-        try fileWrite.fsync()
-        try fileWrite.close(requireAcknowledgement: true)
-        return cancelled ? nil : written
-    }
-
-    private func removeDirectory(client: SMB2Client, path: String, recursive: Bool) throws {
-        guard recursive else { return try client.rmdir(path) }
-
-        try SMB2RemovalPlan(path, on: client, requireDirectory: true).remove()
-    }
-
-    private func read(
-        client: SMB2Client, path: String, range: Range<Int64> = 0..<Int64.max,
-        to destination: SMB2DownloadDestination, progress: ReadProgressHandler
-    ) throws {
-        let file = try SMB2FileHandle(forReadingAtPath: path, on: client)
-        defer { try? file.close() }
-        let filesize = Int64(clamping: try file.fstat().smb2_size)
-        // Both operands are non-negative here (int64Range clamps negative
-        // lower bounds to 0), so the subtraction cannot overflow.
-        let length = range.upperBound - range.lowerBound
-        let size = min(length, filesize - range.lowerBound)
-
-        if size > 0 { try file.seek(offset: range.lowerBound, from: .start) }
-        try destination.copyContents(length: size, chunkSize: file.optimizedReadSize,
-                                     read: file.read(length:), progress: progress)
-    }
-
-    private static func uploadChunkSize(_ requested: Int = 0, client: SMB2Client) -> Int {
-        min(requested > 0 ? requested : SMB2FileHandle.optimizedWriteSize(on: client), 16 << 20)
-    }
-
-    func write(client: SMB2Client, data: Data, toPath: String, offset: Int64? = nil, progress: WriteProgressHandler) throws {
-        let length = Self.uploadChunkSize(client: client)
-        try write(client: client, toPath: toPath, offset: offset, progress: progress) { position in
-            data.dropFirst(Int(position)).prefix(length)
-        }
-    }
-
-    private func write(
-        client: SMB2Client, toPath: String, offset: Int64? = nil, overwrite: Bool = false,
-        progress: WriteProgressHandler, next: (UInt64) throws -> Data,
-        atEnd: (UInt64) -> Bool = { _ in false }
-    ) throws {
-        // A first source error must leave an existing destination untouched.
-        var chunk = try next(0)
-        let file: SMB2FileHandle
-        if offset != nil {
-            file = try SMB2FileHandle(forWritingAtPath: toPath, on: client)
-        } else if overwrite {
-            file = try SMB2FileHandle(forWritingOrCreatingAtPath: toPath, on: client)
-        } else {
-            file = try SMB2FileHandle(forCreatingIfNotExistsAtPath: toPath, on: client)
-        }
-        defer { try? file.close() }
-        if let offset { try file.resize(to: UInt64(offset)) }
-
-        var totalWritten: UInt64 = 0
-        var complete = true
-        while !chunk.isEmpty {
-            let written = try file.write(toAbsoluteOffset: UInt64(offset ?? 0) + totalWritten, data: chunk)
-            totalWritten += UInt64(written)
-            if progress?(Int64(totalWritten)) == false {
-                complete = atEnd(totalWritten)
-                break
-            }
-            chunk = Data()
-            chunk = try next(totalWritten)
-        }
-        // An unwritten tail can also belong to the source through another name.
-        if overwrite, complete {
-            try file.resize(to: totalWritten)
-        }
-        try file.fsync()
-        try file.close(requireAcknowledgement: true)
-    }
-}
-
-
-/// The stream's serial queue owns the file handle, offset and terminal state.
-final class SMB2StreamReadCursor: @unchecked Sendable {
-    let session: SMBSessionLifetime?
-    let path: String
-    let upperBound: Int64
-    var file: SMB2FileHandle?
-    var offset: Int64
-    var finished = false
-
-    init(session: SMBSessionLifetime?, path: String, offset: Int64, upperBound: Int64) {
-        self.session = session
-        self.path = path
-        self.offset = offset
-        self.upperBound = upperBound
-    }
-
-    func finish() {
-        finished = true
-        let open = file
-        file = nil
-        try? open?.close()
-    }
-
-    deinit {
-        // A consumer that abandons the stream mid-way never pulls again, so
-        // finish() may never run. Close asynchronously here — never block
-        // the releasing thread, close can wait on the context lock behind
-        // an in-flight read.
-        if let file {
-            DispatchQueue.global().async { try? file.close() }
-        }
-    }
-
-    func nextChunk() throws -> Data? {
-        guard !finished, offset < upperBound else {
-            finish()
-            return nil
-        }
-        do {
-            guard let session else { throw POSIXError(.ENOTCONN) }
-            try session.begin()
-            defer { session.operations.leave() }
-            let client = session.client
-            let handle: SMB2FileHandle
-            if let file {
-                handle = file
-            } else {
-                handle = try SMB2FileHandle(forReadingAtPath: path, includingAttributes: false, on: client)
-                file = handle
-                try handle.seek(offset: offset, from: .start)
-            }
-            // Read optimal read size, or less if less is remaining.
-            let remainingLength = upperBound - offset
-            let optimizedReadSize = handle.optimizedReadSize
-            let length = remainingLength < optimizedReadSize ? Int(remainingLength) : optimizedReadSize
-            let data = try handle.read(length: length)
-            if data.isEmpty {
-                finish()
-                return nil
-            }
-            offset += Int64(data.count)
-            if offset >= upperBound { finish() }
-            return data
-        } catch {
-            finish()
-            throw error
         }
     }
 }

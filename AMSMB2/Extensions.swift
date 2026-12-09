@@ -261,7 +261,7 @@ enum SMB2DownloadDestination {
     case file(URL)
 
     func copyContents(length: Int64, chunkSize: Int, read: (Int) throws -> Data,
-                      progress: SMB2Manager.ReadProgressHandler) throws {
+                      progress: SMB2FileOperations.ReadProgressHandler) throws {
         func readChunk(remaining: Int64) throws -> Data {
             let data = try read(Int(min(remaining, Int64(chunkSize))))
             if case .file = self, data.isEmpty {
