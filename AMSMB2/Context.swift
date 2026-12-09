@@ -48,21 +48,27 @@ final class SMB2Client: @unchecked Sendable {
     }
 
     final class Cancellation: @unchecked Sendable {
+        private struct Transport {
+            let stop: @Sendable () -> Void
+            // Cleared as soon as destruction starts, even if the owner is still busy.
+            var uploads: [ObjectIdentifier: @Sendable (any Error) -> Void]? = [:]
+        }
+
         private let lock = NSLock()
         private var retired = false
-        private var handlers: [ObjectIdentifier: @Sendable () -> Void] = [:]
+        private var transports: [ObjectIdentifier: Transport] = [:]
 
         // A forced manager disconnect also owns clients still negotiating or serving IPC$.
         private let transportsClosed = DispatchGroup()
 
         @discardableResult
         func cancel(on queue: DispatchQueue) -> DispatchGroup {
-            let pending: [ObjectIdentifier: @Sendable () -> Void] = lock.withLock {
-                guard !retired else { return [:] }
+            let pending = lock.withLock { () -> [@Sendable () -> Void] in
+                guard !retired else { return [] }
                 retired = true
-                return handlers
+                return transports.values.map(\.stop)
             }
-            for stop in pending.values { queue.async(execute: stop) }
+            for stop in pending { queue.async(execute: stop) }
             return transportsClosed
         }
 
@@ -70,20 +76,23 @@ final class SMB2Client: @unchecked Sendable {
             if lock.withLock({ retired }) { throw POSIXError(.ECANCELED) }
         }
 
-        func register(_ id: ObjectIdentifier, onCancel: @escaping @Sendable () -> Void) throws {
-            try lock.withLock {
-                guard !retired else { throw POSIXError(.ECANCELED) }
-                handlers[id] = onCancel
-            }
-        }
-
         func registerTransport(_ client: SMB2Client) throws {
             try lock.withLock {
                 guard !retired else { throw POSIXError(.ECANCELED) }
                 let id = ObjectIdentifier(client)
                 transportsClosed.enter()
-                handlers[id] = { [weak client] in client?.destroyContext() }
+                transports[id] = Transport { [weak client] in client?.destroyContext() }
             }
+        }
+
+        func stopUploads(on client: SMB2Client) {
+            let (uploads, retired) = lock.withLock {
+                (transports[ObjectIdentifier(client)]?.uploads.take(), self.retired)
+            }
+            guard let uploads, !uploads.isEmpty else { return }
+            let error: any Error = retired ? CancellationError() : POSIXError(.ENOTCONN)
+            // Cancelling a producer can synchronously run user code that reenters the connection.
+            for stop in uploads.values { DispatchQueue.global().async { stop(error) } }
         }
 
         func unregisterTransport(_ client: SMB2Client) {
@@ -91,18 +100,19 @@ final class SMB2Client: @unchecked Sendable {
                 let id = ObjectIdentifier(client)
                 // A weak cancellation handler can run after deinit starts, while
                 // teardown is still queued. Only the native owner confirms closure.
-                if handlers.removeValue(forKey: id) != nil { transportsClosed.leave() }
+                if transports.removeValue(forKey: id) != nil { transportsClosed.leave() }
             }
         }
 
-        func unregister(_ id: ObjectIdentifier) {
-            _ = lock.withLock { handlers.removeValue(forKey: id) }
-        }
-
-        func withHandler(for id: ObjectIdentifier, onCancel: @escaping @Sendable () -> Void,
-                         perform: () throws -> Void) throws {
-            try register(id, onCancel: onCancel)
-            defer { unregister(id) }
+        func withUpload(on client: SMB2Client, id: ObjectIdentifier, onClose: @escaping @Sendable (any Error) -> Void,
+                        perform: () throws -> Void) throws {
+            let transport = ObjectIdentifier(client)
+            try lock.withLock {
+                guard !retired else { throw POSIXError(.ECANCELED) }
+                guard transports[transport]?.uploads != nil else { throw POSIXError(.ENOTCONN) }
+                transports[transport]?.uploads?[id] = onClose
+            }
+            defer { _ = lock.withLock { transports[transport]?.uploads?.removeValue(forKey: id) } }
             try perform()
         }
     }
@@ -132,6 +142,7 @@ final class SMB2Client: @unchecked Sendable {
 
     func destroyContext() {
         interrupt.signal()
+        cancellation.stopUploads(on: self)
         onOwner {
             interrupt.finish()
             guard let context else { return }

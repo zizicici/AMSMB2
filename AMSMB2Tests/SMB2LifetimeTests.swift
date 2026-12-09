@@ -96,6 +96,53 @@ final class SMB2LifetimeTests: XCTestCase {
         wait(for: [closed, finished], timeout: 2)
     }
 
+    func testConnectionLossWakesOnlyUploadsOnTheLostTransport() async throws {
+        let generation = SMB2Client.Cancellation()
+        let (lost, peer) = try makeClient(cancellation: generation)
+        let (healthy, otherPeer) = try makeClient(cancellation: generation)
+        defer { lost.destroyContext(); healthy.destroyContext(); _ = close(peer); _ = close(otherPeer) }
+        let session = SMBSession(client: lost, share: "old", encrypted: false, queue: .global())
+        let other = SMBSession(client: healthy, share: "new", encrypted: false, queue: .global())
+        let waiting = expectation(description: "both uploads await input")
+        waiting.expectedFulfillmentCount = 2
+        func startUpload(on session: SMBSession, expecting code: POSIXErrorCode, ended: XCTestExpectation)
+            -> AsyncThrowingStream<Data, any Error>.Continuation {
+            let input = AsyncThrowingStream<Data, any Error>.makeStream()
+            let source = AsyncThrowingStream<Data, any Error>(unfolding: {
+                waiting.fulfill()
+                var iterator = input.stream.makeAsyncIterator()
+                return try await iterator.next()
+            })
+            session.write(stream: source, toPath: "test", progress: nil) { error in
+                XCTAssertEqual((error as? POSIXError)?.code, code)
+                ended.fulfill()
+            }
+            return input.continuation
+        }
+
+        let ended = expectation(description: "lost upload finished")
+        let otherEnded = expectation(description: "healthy upload returned its own source error")
+        let input = startUpload(on: session, expecting: .ENOTCONN, ended: ended)
+        let otherInput = startUpload(on: other, expecting: .EINTR, ended: otherEnded)
+        defer { input.finish(); otherInput.finish() }
+        await fulfillment(of: [waiting], timeout: 2)
+        let echo = Task { try await session.echo() }
+        _ = try receivePacket(peer)
+        _ = shutdown(peer, Int32(SHUT_RDWR))
+        do { try await echo.value; XCTFail("The disconnected peer answered ECHO") }
+        catch { XCTAssertEqual((error as? POSIXError)?.code, .ENOTCONN) }
+        let drained = expectation(description: "graceful close drained the lost upload")
+        Task {
+            do { try await session.close(); XCTFail("The disconnected peer confirmed LOGOFF") }
+            catch { XCTAssertEqual((error as? POSIXError)?.code, .ENOTCONN) }
+            drained.fulfill()
+        }
+        await fulfillment(of: [ended, drained], timeout: 2)
+        otherInput.finish(throwing: POSIXError(.EINTR))
+        await fulfillment(of: [otherEnded], timeout: 2)
+        XCTAssertTrue(healthy.isActive)
+    }
+
     func testRetiredTransportWaitsForNativeDestructionAfterItsLastReferenceIsReleased() throws {
         let cancellation = SMB2Client.Cancellation()
         let resumeOwner = DispatchSemaphore(value: 0)
@@ -757,10 +804,10 @@ private var streamSocket: Int32 {
 #endif
 }
 
-private func makeClient() throws -> (SMB2Client, Int32) {
+private func makeClient(cancellation: SMB2Client.Cancellation = .init()) throws -> (SMB2Client, Int32) {
     var sockets: [Int32] = [-1, -1]
     guard socketpair(AF_UNIX, streamSocket, 0, &sockets) == 0 else { throw POSIXError(.EIO) }
-    let client = try SMB2Client()
+    let client = try SMB2Client(cancellation: cancellation)
     try client.withThreadSafeContext { context in
         context.pointee.fd = sockets[0]
         context.pointee.credits = 32

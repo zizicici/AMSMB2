@@ -101,8 +101,8 @@ final class SMBUploadSource<Seq>: @unchecked Sendable where Seq: AsyncSequence, 
         close(error: nil)
     }
 
-    func cancel() {
-        close(error: CancellationError())
+    func cancel(with error: any Error = CancellationError()) {
+        close(error: error)
     }
 
     private func close(error: (any Error)?) {
