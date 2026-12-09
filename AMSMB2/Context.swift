@@ -27,12 +27,6 @@ final class SMB2Client: @unchecked Sendable {
     private let ownerKey = DispatchSpecificKey<Void>()
     private let interrupt: SMBPollInterrupt
 
-    /// True only while `smb2_service()` itself is on the stack, so callbacks
-    /// it fires can be told apart from callbacks fired during the teardown
-    /// inside `service()` (which only carry placeholder statuses). Accessed
-    /// exclusively on the context owner.
-    private var isServicing = false
-
     final class Timeout: @unchecked Sendable {
         private let lock = NSLock()
         private var seconds: Int32
@@ -223,9 +217,7 @@ extension SMB2Client {
     
     private func service(_ event: pollfd) throws {
         try withThreadSafeContext { context in
-            isServicing = true
             let result = smb2_service_fd(context, event.fd, Int32(event.revents))
-            isServicing = false
             if result < 0 {
                 if event.fd == -1, context.pointee.fd < 0, context.pointee.connect_cb != nil,
                    context.pointee.connecting_fds_count > 0 {
@@ -236,7 +228,6 @@ extension SMB2Client {
                     return
                 }
                 let description = errorString
-                destroyContext()
                 if result == -1 {
                     // smb2_service() signals "connection failed" with a bare
                     // -1; the reason is in the error string, not an errno.
@@ -253,27 +244,15 @@ extension SMB2Client {
 
 extension SMB2Client {
     private final class Reply {
-        var result: Int32 = .init(NTStatus.success.rawValue)
-        var isFinished: Bool = false
+        var status: Int32?
         var dataHandler: ((UnsafeMutableRawPointer?) -> Void)?
-        weak var client: SMB2Client?
-        /// Whether the completing callback fired while `smb2_service()` was
-        /// on the stack — i.e. it carries this operation's real result (a
-        /// delivered reply, or the connect callback with the actual connect
-        /// error). Callbacks fired during teardown inside `service()` only
-        /// carry placeholder statuses.
-        var completedDuringService = false
 
         func finish(status: Int32, commandData: UnsafeMutableRawPointer?) {
-            let ntStatus = NTStatus(rawValue: status)
-            if ntStatus != .success {
-                result = status
-            }
             defer {
                 dataHandler = nil
-                isFinished = true
+                self.status = status
             }
-            guard !ntStatus.deliversErrorReply else {
+            guard !NTStatus(rawValue: status).deliversErrorReply else {
                 // Failed commands deliver a small smb2_error_reply where the caller expects
                 // its own reply struct; decoding it would read out of bounds. The payload
                 // is freed by smb2_free_pdu(). Typed APIs handle any separately owned output.
@@ -372,7 +351,7 @@ extension SMB2Client {
         let startTime = start ?? ProcessInfo.processInfo.systemUptime
         var sockets = ReplyPoll()
         var armedTimeout = nativeTimeout
-        while !cb.isFinished {
+        while cb.status == nil {
             try cancellation.check()
             let context = try self.context.unwrap()
             let seconds = timeout
@@ -397,7 +376,7 @@ extension SMB2Client {
             if armedTimeout > 0 {
                 smb2_timeout_pdus(context)
             }
-            if cb.isFinished {
+            if cb.status != nil {
                 destroyContext()
                 break
             }
@@ -408,17 +387,14 @@ extension SMB2Client {
             do {
                 try service(event)
             } catch {
-                // A callback that completed while smb2_service() itself ran
-                // carries this operation's real result (a delivered reply, or
-                // the connect callback with the actual connect error) — keep
-                // it; the failure surfaces on the next operation, like
-                // libsmb2's own synchronous wait loop. A callback that only
-                // completed during the teardown inside service() carries a
-                // placeholder status (bare -1, or a negated cancellation);
-                // surface the connection failure with its description
-                // instead of letting the placeholder degrade into a
-                // meaningless errno.
-                if cb.completedDuringService { break }
+                // The owner has not started teardown yet. A callback already
+                // delivered by smb2_service_fd carries this request's real status.
+                // Without one, propagate the connection error before cleanup
+                // can deliver a placeholder for the pending request.
+                if cb.status != nil {
+                    destroyContext()
+                    break
+                }
                 throw error
             }
         }
@@ -427,13 +403,7 @@ extension SMB2Client {
     static let generic_handler: smb2_command_cb = { smb2, status, command_data, cbdata in
         guard let cbdata else { return }
         let callbackData = Unmanaged<Reply>.fromOpaque(cbdata).takeUnretainedValue()
-        callbackData.completedDuringService = callbackData.client?.isServicing ?? false
-        guard let smb2, smb2.pointee.fd >= 0 else {
-            callbackData.result = status
-            callbackData.detachHandler()
-            callbackData.isFinished = true
-            return
-        }
+        if (smb2?.pointee.fd ?? -1) < 0 { callbackData.detachHandler() }
         callbackData.finish(status: status, commandData: command_data)
     }
 
@@ -458,7 +428,6 @@ extension SMB2Client {
             let nativeTimeout = Int32(timeout)
             smb2_set_timeout(context, nativeTimeout)
             let reply = Reply()
-            reply.client = self
             var decoded: Result<Value, any Error>?
             reply.dataHandler = { data in decoded = Result { try decode(self, data) } }
             defer { withExtendedLifetime(reply) {} }
@@ -472,8 +441,9 @@ extension SMB2Client {
                 destroyContext()
                 throw error
             }
-            try validate(reply.result)
-            return try (reply.result, decoded.unwrap().get())
+            let status = try reply.status.unwrap()
+            try validate(status)
+            return try (status, decoded.unwrap().get())
         }
     }
 
