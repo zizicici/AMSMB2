@@ -231,6 +231,8 @@ extension Date {
 }
 
 struct SMB2Timestamp: Equatable, Sendable {
+    private static let unixEpochSecondsSince1601: Int64 = 11_644_473_600
+
     /// The latest whole second accepted by the FILETIME encoder. Reserve
     /// one second for fractional ticks to keep the 64-bit sum representable.
     ///
@@ -245,32 +247,24 @@ struct SMB2Timestamp: Equatable, Sendable {
 
     init(_ date: Date) throws {
         let interval = date.timeIntervalSince1970
-        guard interval.isFinite, interval >= 0 else {
-            throw Self.invalidDateError
-        }
-
         let integralSeconds = interval.rounded(.down)
-        guard let signedSeconds = Int64(exactly: integralSeconds) else {
+        guard interval.isFinite, let signedSeconds = Int64(exactly: integralSeconds),
+              signedSeconds >= -Self.unixEpochSecondsSince1601, signedSeconds <= Self.maxEncodableSeconds else {
             throw Self.invalidDateError
         }
 
-        let fractionalSeconds = interval - integralSeconds
-        let scaledNanoseconds = (fractionalSeconds * Double(NSEC_PER_SEC)).rounded(.towardZero)
-        guard let nanoseconds = UInt64(exactly: scaledNanoseconds),
-              nanoseconds < UInt64(NSEC_PER_SEC) else {
-            throw Self.invalidDateError
-        }
-        guard UInt64(signedSeconds) <= Self.maxEncodableSeconds else {
-            throw Self.invalidDateError
-        }
-
-        fileTime = 116_444_736_000_000_000 + UInt64(signedSeconds) * 10_000_000 + nanoseconds / 100
+        // Apply the epoch offset to whole seconds so it cannot round away fractional ticks.
+        let seconds = UInt64(signedSeconds + Self.unixEpochSecondsSince1601)
+        let nanoseconds = UInt64((interval - integralSeconds) * Double(NSEC_PER_SEC))
+        fileTime = seconds * 10_000_000 + nanoseconds / 100
+        // FILE_BASIC_INFORMATION interprets zero as a request to keep the current timestamp.
+        guard fileTime != 0 else { throw Self.invalidDateError }
     }
 
     private static var invalidDateError: POSIXError {
         POSIXError(
             .invalidArgument,
-            description: "Date cannot be represented by libsmb2's unsigned timestamp fields."
+            description: "Date cannot be set as an SMB file timestamp."
         )
     }
 }

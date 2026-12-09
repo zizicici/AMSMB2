@@ -19,12 +19,23 @@ final class SMB2TimestampTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(fractional.fileTime, 116_444_736_012_500_000)
     }
 
-    func testRejectsNegativeNonFiniteAndOverflowingDates() {
+    func testEncodesHistoricalDatesAndTheirFractionalSeconds() throws {
+        let filetimeEpoch: TimeInterval = -11_644_473_600
+        XCTAssertEqual(try SMB2Timestamp(Date(timeIntervalSince1970: filetimeEpoch + 0.125)).fileTime,
+                       1_250_000)
+        XCTAssertEqual(try SMB2Timestamp(Date(timeIntervalSince1970: -0.25)).fileTime,
+                       116_444_735_997_500_000)
+        let firstDate = Date(timeIntervalSince1970: filetimeEpoch.nextUp)
+        XCTAssertEqual(try SMB2Timestamp(firstDate).fileTime, 19)
+    }
+
+    func testRejectsNoChangeSentinelOutOfRangeAndNonFiniteDates() {
         let invalidDates = [
-            Date(timeIntervalSince1970: -1),
-            Date(timeIntervalSince1970: -0.5),
+            Date(timeIntervalSince1970: -11_644_473_600), // FILETIME zero means no change.
+            Date(timeIntervalSince1970: -11_644_473_601),
             Date(timeIntervalSince1970: .nan),
             Date(timeIntervalSince1970: .infinity),
+            Date(timeIntervalSince1970: -.infinity),
             Date(timeIntervalSince1970: Double(Int64.max)),
             Date(timeIntervalSince1970: .greatestFiniteMagnitude),
         ]
@@ -63,7 +74,7 @@ final class SMB2TimestampTests: XCTestCase, @unchecked Sendable {
         for key in keys {
             let completion = expectation(description: key.rawValue)
             manager.setAttributes(
-                attributes: [key: Date(timeIntervalSince1970: -1)],
+                attributes: [key: Date(timeIntervalSince1970: -11_644_473_600)],
                 ofItemAtPath: "/unused"
             ) { error in
                 XCTAssertEqual((error as? POSIXError)?.code, .EINVAL)
@@ -79,7 +90,7 @@ final class SMB2TimestampTests: XCTestCase, @unchecked Sendable {
 
         do {
             try await manager.setAttributes(
-                attributes: [.contentModificationDateKey: Date(timeIntervalSince1970: -1)],
+                attributes: [.contentModificationDateKey: Date(timeIntervalSince1970: -11_644_473_601)],
                 ofItemAtPath: "/unused"
             )
             XCTFail("Expected an invalid-argument error")
@@ -90,6 +101,21 @@ final class SMB2TimestampTests: XCTestCase, @unchecked Sendable {
 
     private func makeManager() -> SMB2Manager {
         SMB2Manager(url: URL(string: "smb://localhost")!, credential: nil)!
+    }
+}
+
+extension SMB2ManagerTests {
+    func testHistoricalModificationDateRoundTrip() async throws {
+        let manager = try XCTUnwrap(SMB2Manager(url: server, credential: credential))
+        try await manager.connectShare(name: share, encrypted: encrypted)
+        let path = "historical-date-\(UUID().uuidString).dat"
+        try await manager.write(data: Data(), toPath: path, progress: nil)
+        addTeardownBlock { try? await manager.removeFile(atPath: path) }
+
+        let date = Date(timeIntervalSince1970: -315_619_199.875) // 1960-01-01 00:00:00.125 UTC
+        try await manager.setAttributes(attributes: [.contentModificationDateKey: date], ofItemAtPath: path)
+        let attributes = try await manager.attributesOfItem(atPath: path)
+        XCTAssertEqual(attributes.contentModificationDate, date)
     }
 }
 
