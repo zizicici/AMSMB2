@@ -412,7 +412,8 @@ public class SMB2Manager: NSObject, NSSecureCoding, Codable, NSCopying, CustomRe
                     let clients = clientLock.withLock { draining[id]?.clients ?? [] }
                     var failure: (any Error)?
                     for client in clients {
-                        do { try client.disconnect() }
+                        // The current share is last. A retained stream can outlive an older transport.
+                        do { try client.disconnect(allowAlreadyClosed: client !== clients.last) }
                         catch { if failure == nil { failure = error } }
                     }
                     // A force-disconnect that took this record owns its completion.

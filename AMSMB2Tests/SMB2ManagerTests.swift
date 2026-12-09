@@ -144,6 +144,16 @@ class SMB2ManagerTests: XCTestCase, @unchecked Sendable {
         }
     }
 
+    func testGracefulDisconnectAfterReconnectingWithAnOldStream() async throws {
+        let smb = try XCTUnwrap(SMB2Manager(url: server, credential: credential))
+        try await smb.connectShare(name: share, encrypted: encrypted)
+        let oldStream: AsyncThrowingStream<Data, any Error> = smb.contents(atPath: fileName())
+        defer { withExtendedLifetime(oldStream) {} }
+        try XCTUnwrap(smb.client).destroyContext()
+        try await smb.connectShare(name: share, encrypted: encrypted)
+        try await smb.disconnectShare(gracefully: true)
+    }
+
     func testConnectDisconnect() async throws {
         let smb = SMB2Manager(url: server, credential: credential)!
         try await smb.connectShare(name: share, encrypted: encrypted)

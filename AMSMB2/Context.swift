@@ -351,9 +351,10 @@ extension SMB2Client {
         }
     }
 
-    func disconnect() throws {
-        try withThreadSafeContext { _ in
+    func disconnect(allowAlreadyClosed: Bool = false) throws {
+        try withLockedContext { _ in
             defer { destroyContext() }
+            if allowAlreadyClosed, !isActive { return }
             // The high-level helper discards LOGOFF errors and maps every
             // TREE_DISCONNECT failure to ENOMEM. Observe both raw replies.
             try async_await_pdu { context, callback in
