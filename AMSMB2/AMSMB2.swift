@@ -84,10 +84,6 @@ public class SMB2Manager: SMB2FileOperations, NSSecureCoding, Codable, NSCopying
             throw POSIXError(.ECANCELED)
         }
         let previous = session
-        if previous?.client === client {
-            clientLock.unlock()
-            return
-        }
         if let previous {
             // A transfer or a pull stream may still own the previous share.
             replacedSessions.removeAll { $0.session == nil }
@@ -356,7 +352,8 @@ public class SMB2Manager: SMB2FileOperations, NSSecureCoding, Codable, NSCopying
             if let state, state.encrypted == encrypted, state.share.utf8.elementsEqual(name.utf8) {
                 // A cached transport may have gone idle. A fresh TREE_CONNECT already confirms the share.
                 if (try? state.client.echo()) != nil {
-                    try self.setClient(state.client, share: name, encrypted: encrypted, for: requests)
+                    // A disconnect can retire this generation while ECHO is in flight.
+                    _ = try self.currentSession(for: requests)
                     return
                 }
             }
@@ -419,24 +416,18 @@ public class SMB2Manager: SMB2FileOperations, NSSecureCoding, Codable, NSCopying
                 if let completionHandler { q.async { completionHandler(error) } }
             }
             clientLock.unlock()
-            submitted.previousDisconnect.notify(queue: q) { [self] in
-                submitted.operations.notify(queue: q) { [self] in
-                    let id = ObjectIdentifier(cancellation)
-                    Task {
-                        var failure: (any Error)?
-                        for session in sessions {
-                            do { try await session.close(gracefully: true, allowAlreadyClosed: session !== current) }
-                            catch { if failure == nil { failure = error } }
-                        }
-                        // A released stream or retired connect may still have native cleanup queued.
-                        let transports = cancellation.cancel(on: q)
-                        await withCheckedContinuation { continuation in
-                            transports.notify(queue: q) { continuation.resume() }
-                        }
-                        let pending = clientLock.withLock { draining.removeValue(forKey: id) }
-                        pending?.finish(failure)
-                    }
+            Task.detached { [self] in
+                await wait(for: submitted.previousDisconnect)
+                await wait(for: submitted.operations)
+                var failure: (any Error)?
+                for session in sessions {
+                    do { try await session.close(gracefully: true, allowAlreadyClosed: session !== current) }
+                    catch { if failure == nil { failure = error } }
                 }
+                // A released stream or retired connect may still have native cleanup queued.
+                await wait(for: cancellation.cancel(on: q))
+                let pending = clientLock.withLock { draining.removeValue(forKey: ObjectIdentifier(cancellation)) }
+                pending?.finish(failure)
             }
         } else {
             let pending = Array(draining.values)
@@ -444,9 +435,7 @@ public class SMB2Manager: SMB2FileOperations, NSSecureCoding, Codable, NSCopying
             clientLock.unlock()
             let transportGroups = ([cancellation] + pending.map(\.cancellation)).map { $0.cancel(on: q) }
             Task {
-                for group in transportGroups {
-                    await withCheckedContinuation { continuation in group.notify(queue: q) { continuation.resume() } }
-                }
+                for group in transportGroups { await wait(for: group) }
                 for session in sessions { session.finishForcedClose() }
                 for old in pending {
                     for session in old.sessions { session.finishForcedClose() }
@@ -494,10 +483,12 @@ public class SMB2Manager: SMB2FileOperations, NSSecureCoding, Codable, NSCopying
         enumerateHidden: Bool = false,
         completionHandler: @Sendable @escaping (_ result: Result<[(name: String, comment: String)], any Error>) -> Void
     ) {
-        // Connecting to Interprocess Communication share
-        with(shareName: "IPC$", encrypted: false, completionHandler: completionHandler) { client in
-            try client.shareEnum().map(enumerateHidden: enumerateHidden)
-        }
+        perform({ requests in
+            let client = try self.connect(shareName: "IPC$", encrypted: false, for: requests)
+            // The private IPC$ transport can close locally as soon as the RPC completes.
+            defer { client.destroyContext() }
+            return try client.shareEnum().map(enumerateHidden: enumerateHidden)
+        }, completion: completionHandler)
     }
 
     /**
@@ -570,16 +561,9 @@ extension SMB2Manager {
         return client
     }
 
-    private func with<T>(
-        shareName: String, encrypted: Bool, completionHandler: @Sendable @escaping (Result<T, any Error>) -> Void,
-        handler: @Sendable @escaping (_ client: SMB2Client) throws -> T
-    ) {
-        perform({ requests in
-            // The private IPC$ session has no other users. Release its transport
-            // locally so a completed RPC never waits for extra teardown replies.
-            let client = try self.connect(shareName: shareName, encrypted: encrypted, for: requests)
-            defer { client.destroyContext() }
-            return try handler(client)
-        }, completion: completionHandler)
+    private func wait(for group: DispatchGroup) async {
+        await withCheckedContinuation { continuation in
+            group.notify(queue: q) { continuation.resume() }
+        }
     }
 }
