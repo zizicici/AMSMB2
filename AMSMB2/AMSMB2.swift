@@ -78,19 +78,18 @@ public class SMB2Manager: SMB2FileOperations, NSSecureCoding, Codable, NSCopying
     /// `connectShare(name:encrypted:)` must not hand back a live
     /// connection negotiated with a different encryption mode.
     private func setClient(_ client: SMB2Client, share: String, encrypted: Bool, for submitted: Requests) throws {
-        clientLock.lock()
-        guard requests === submitted else {
-            clientLock.unlock()
-            throw POSIXError(.ECANCELED)
+        let previous = try clientLock.withLock {
+            guard requests === submitted else { throw POSIXError(.ECANCELED) }
+            try SMBTaskOperation.current?.check()
+            let previous = session
+            if let previous {
+                // A transfer or a pull stream may still own the previous share.
+                replacedSessions.removeAll { $0.session == nil }
+                replacedSessions.append(WeakSession(session: previous))
+            }
+            session = SMBSession(client: client, share: share, encrypted: encrypted, queue: q)
+            return previous
         }
-        let previous = session
-        if let previous {
-            // A transfer or a pull stream may still own the previous share.
-            replacedSessions.removeAll { $0.session == nil }
-            replacedSessions.append(WeakSession(session: previous))
-        }
-        session = SMBSession(client: client, share: share, encrypted: encrypted, queue: q)
-        clientLock.unlock()
         // Client destruction may acquire the context lock and perform I/O.
         withExtendedLifetime(previous) {}
     }
@@ -311,10 +310,11 @@ public class SMB2Manager: SMB2FileOperations, NSSecureCoding, Codable, NSCopying
                 return try await withCheckedThrowingContinuation { continuation in
                     q.async { [self] in
                         let result = Result {
-                            let client = try connect(shareName: name, encrypted: encrypted, timeout: interval,
-                                                     cancellation: cancellation)
-                            try cancellation.check()
-                            return SMBSession(client: client, share: name, encrypted: encrypted, queue: q)
+                            try withConnection(shareName: name, encrypted: encrypted, timeout: interval,
+                                               cancellation: cancellation) { client in
+                                try cancellation.check()
+                                return SMBSession(client: client, share: name, encrypted: encrypted, queue: q)
+                            }
                         }
                         continuation.resume(with: result)
                     }
@@ -351,13 +351,17 @@ public class SMB2Manager: SMB2FileOperations, NSSecureCoding, Codable, NSCopying
             let state = try self.currentSession(for: requests)
             if let state, state.encrypted == encrypted, state.share.utf8.elementsEqual(name.utf8) {
                 // A cached transport may have gone idle. A fresh TREE_CONNECT already confirms the share.
-                if (try? state.client.echo()) != nil {
+                let answered = (try? state.client.echo()) != nil
+                // The ECHO uses a published client shared by other file operations.
+                try SMBTaskOperation.current?.check()
+                if answered {
                     // A disconnect can retire this generation while ECHO is in flight.
                     _ = try self.currentSession(for: requests)
                     return
                 }
             }
-            let client = try self.connect(shareName: name, encrypted: encrypted, for: requests)
+            let client = try self.withConnection(shareName: name, encrypted: encrypted,
+                                                 cancellation: requests.cancellation) { $0 }
             try self.setClient(client, share: name, encrypted: encrypted, for: requests)
         }, completion: Self.simpleResult(completionHandler))
     }
@@ -484,10 +488,10 @@ public class SMB2Manager: SMB2FileOperations, NSSecureCoding, Codable, NSCopying
         completionHandler: @Sendable @escaping (_ result: Result<[(name: String, comment: String)], any Error>) -> Void
     ) {
         perform({ requests in
-            let client = try self.connect(shareName: "IPC$", encrypted: false, for: requests)
-            // The private IPC$ transport can close locally as soon as the RPC completes.
-            defer { client.destroyContext() }
-            return try client.shareEnum().map(enumerateHidden: enumerateHidden)
+            try self.withConnection(shareName: "IPC$", encrypted: false, cancellation: requests.cancellation) { client in
+                defer { client.destroyContext() }
+                return try client.shareEnum().map(enumerateHidden: enumerateHidden)
+            }
         }, completion: completionHandler)
     }
 
@@ -541,24 +545,18 @@ extension SMB2Manager {
         return (needsBrackets ? "[\(host)]" : host) + (port.map { ":\($0)" } ?? "")
     }
 
-    private func connect(shareName: String, encrypted: Bool, for requests: Requests) throws -> SMB2Client {
-        try connect(shareName: shareName, encrypted: encrypted, timeout: configuredTimeout, cancellation: requests.cancellation)
-    }
-
-    private func connect(shareName: String, encrypted: Bool, timeout: SMB2Client.Timeout,
-                         cancellation: SMB2Client.Cancellation) throws -> SMB2Client {
-        let client = try SMB2Client(timeout: timeout, cancellation: cancellation)
-        try client.configure(domain: credentials.domain, workstation: credentials.workstation, user: credentials.user,
-                             password: credentials.password, encrypted: encrypted)
-        let server = Self.serverAddress(host: url.host!, port: url.port)
-        // Pass nil so libsmb2's connect path leaves the credentials set by
-        // configure() untouched. smb2_set_user() — which connect calls for
-        // any non-NULL user, including "" — would overwrite the configured
-        // username and re-read NTLM_USER_FILE, clearing the password when no
-        // entry matches. Credentials always come from this manager.
-        try client.connect(server: server, share: shareName, user: nil)
-        guard client.isActive else { throw POSIXError(.ENOTCONN) }
-        return client
+    private func withConnection<T>(shareName: String, encrypted: Bool, timeout: SMB2Client.Timeout? = nil,
+                                   cancellation: SMB2Client.Cancellation, _ body: (SMB2Client) throws -> T) throws -> T {
+        let client = try SMB2Client(timeout: timeout ?? configuredTimeout, cancellation: cancellation)
+        return try SMBTaskOperation.withPrivateClient(client) {
+            try client.configure(domain: credentials.domain, workstation: credentials.workstation, user: credentials.user,
+                                 password: credentials.password, encrypted: encrypted)
+            let server = Self.serverAddress(host: url.host!, port: url.port)
+            // A nil user preserves the configured credentials and skips re-reading NTLM_USER_FILE.
+            try client.connect(server: server, share: shareName, user: nil)
+            guard client.isActive else { throw POSIXError(.ENOTCONN) }
+            return try body(client)
+        }
     }
 
     private func wait(for group: DispatchGroup) async {

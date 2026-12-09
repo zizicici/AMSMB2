@@ -10,6 +10,7 @@ final class SMBTaskOperation: @unchecked Sendable {
     @TaskLocal static var current: SMBTaskOperation?
     private let lock = NSLock()
     private var cancelled = false
+    private weak var privateClient: SMB2Client?
     private enum Phase {
         // Only a queued operation can complete its continuation directly on cancellation.
         case noEarlyCompletion, queued(@Sendable () -> Void), complete
@@ -61,6 +62,22 @@ final class SMBTaskOperation: @unchecked Sendable {
         if lock.withLock({ cancelled }) { throw CancellationError() }
     }
 
+    /// A new transport belongs only to this task until it is ready to publish.
+    /// IPC$ stays private through the last enumeration reply.
+    static func withPrivateClient<T>(_ client: SMB2Client, _ body: () throws -> T) throws -> T {
+        guard let task = current else { return try body() }
+        try task.lock.withLock {
+            guard !task.cancelled else { throw CancellationError() }
+            task.privateClient = client
+        }
+        let result = Result { try body() }
+        try task.lock.withLock {
+            task.privateClient = nil
+            guard !task.cancelled else { throw CancellationError() }
+        }
+        return try result.get()
+    }
+
     func submitting() throws {
         try lock.withLock {
             guard !cancelled else { throw CancellationError() }
@@ -71,6 +88,7 @@ final class SMBTaskOperation: @unchecked Sendable {
     private func cancel() {
         let finish: (@Sendable () -> Void)? = lock.withLock {
             cancelled = true
+            privateClient?.interruptWait()
             guard case let .queued(finish) = phase else { return nil }
             phase = .complete
             return finish

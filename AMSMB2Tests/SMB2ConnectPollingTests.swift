@@ -34,24 +34,38 @@ final class SMB2ConnectPollingTests: XCTestCase {
     }
 
     func testCancellingIndependentSessionDuringSilentHandshake() async throws {
+        try await checkCancellingPrivateHandshake { _ = try await $0.openSession(name: "test") }
+    }
+
+    func testCancellingManagerConnectDuringSilentHandshake() async throws {
+        try await checkCancellingPrivateHandshake { try await $0.connectShare(name: "test") }
+    }
+
+    func testCancellingShareEnumerationDuringSilentHandshake() async throws {
+        try await checkCancellingPrivateHandshake { _ = try await $0.listShares() }
+    }
+
+    private func checkCancellingPrivateHandshake(
+        _ connect: @escaping @Sendable (SMB2Manager) async throws -> Void
+    ) async throws {
         let listener = socket(AF_INET, streamSocket, 0)
         defer { _ = close(listener) }
         let port = try listenOnLoopback(listener)
         let manager = try XCTUnwrap(SMB2Manager(url: XCTUnwrap(URL(string: "smb://127.0.0.1:\(port)")), credential: nil))
         manager.timeout = 0
         let finished = expectation(description: "session creation cancelled")
-        let connect = Task {
-            do { _ = try await manager.openSession(name: "test"); XCTFail("Silent share connected") }
+        let task = Task {
+            do { try await connect(manager); XCTFail("Silent share connected") }
             catch { XCTAssertTrue(error is CancellationError) }
             finished.fulfill()
         }
         var event = pollfd(fd: listener, events: Int16(POLLIN), revents: 0)
-        guard poll(&event, 1, 5000) == 1 else { connect.cancel(); return XCTFail("No handshake") }
+        guard poll(&event, 1, 5000) == 1 else { task.cancel(); return XCTFail("No handshake") }
         let peer = accept(listener, nil, nil)
         defer { _ = close(peer) }
         event = pollfd(fd: peer, events: Int16(POLLIN), revents: 0)
-        guard poll(&event, 1, 5000) == 1 else { connect.cancel(); return XCTFail("No negotiation") }
-        connect.cancel()
+        guard poll(&event, 1, 5000) == 1 else { task.cancel(); return XCTFail("No negotiation") }
+        task.cancel()
         await fulfillment(of: [finished], timeout: 2)
         XCTAssertNil(manager.client)
     }

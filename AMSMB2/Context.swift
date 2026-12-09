@@ -141,6 +141,11 @@ final class SMB2Client: @unchecked Sendable {
         }
     }
 
+    /// Wake an exchange on a private client without waiting for its native owner.
+    func interruptWait() {
+        interrupt.signal()
+    }
+
     func withThreadSafeContext<R>(_ handler: (UnsafeMutablePointer<smb2_context>) throws -> R)
         throws -> R
     {
