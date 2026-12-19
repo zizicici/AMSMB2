@@ -1,6 +1,6 @@
 # libsmb2 fork
 
-`Dependencies/libsmb2` tracks the `watermelon261208` branch of
+`Dependencies/libsmb2` tracks the `watermelon261219` branch of
 [zizicici/libsmb2](https://github.com/zizicici/libsmb2) (see `branch` in
 `.gitmodules`).
 
@@ -112,7 +112,7 @@ read stream).
 
 ## Known limitations (documented, not fixed)
 
-- At pin `6f32b065`, `open_flags_to_create_request` in `lib/libsmb2.c`
+- At pin `d7155b87`, `open_flags_to_create_request` in `lib/libsmb2.c`
   adds EA and attribute rights to POSIX read/write modes. AMSMB2 requests
   data rights directly for reads, uploads, appends, truncation and copy,
   adding `FILE_READ_ATTRIBUTES` when it queries file metadata. When a
